@@ -1,129 +1,161 @@
-# Ô kiểm 5 (2026-11-25): bảng DAX chưa dịch, bảng điền tay có phân quyền, hàm tính theo ô.
-# Chỉ in mã và số: không in tên báo cáo, bảng, cột hay dòng nào. Không gọi model, không ghi gì.
+# Kiểm: ô nào chọn chỉ tiêu theo một cột, bot lấy chỉ tiêu từ đâu, slicer đó nằm đâu.
+# Không gọi model, không ghi gì. Phần in ra có tên thật: chỉ đọc ở máy công ty.
 import dataclasses
-from collections import Counter, defaultdict
 
 from chatbot.config import load_agent_config
 from chatbot.formula import face
-from chatbot.formula import locate as loc
-from chatbot.formula.sql_plan import sql_plan
+from chatbot.formula.locate import FormulaTarget
 from chatbot.formula.tree import build_tree
-from chatbot.formula.visual_sql import field_measure
 from chatbot.knowledge import AllowedDivisions, KnowledgeSearch
 
-_EMAIL_HINTS = ("mail", "user", "upn", "login")  # cột có tên giống email hay tài khoản
+CHECK_REPORT = ""  # tên hoặc report_id, như SKETCH_REPORT ở ô 5
+CHECK_PAGE = ""  # để trống: mọi trang; hoặc tên một trang
+CHECK_QUESTION = ""  # để trống: như khi câu hỏi không nêu tên chỉ tiêu nào
+
+_CHECK_SOURCE_WORDS = {
+    "formula": "công thức tầng trên",
+    "filter": "bộ lọc của ô, trang hoặc báo cáo (khung Filters)",
+    "bookmark": "bookmark",
+    "question": "chữ trong câu hỏi",
+    "image": "chữ trong ảnh",
+    "slicer": "SLICER, theo lựa chọn lúc lưu báo cáo",
+    "default": "slicer không chọn gì, lấy nhánh mặc định",
+    "assumed": "ĐOÁN: chỉ tiêu báo cáo hiện khi mở",
+}
+_CHECK_MAX_OTHERS = 12
 
 
-def _input_status(report, table):
-    entry = {k.casefold(): v for k, v in report.table_sql.items()}.get(table.casefold())
-    if entry is None:
-        source = {k.casefold(): v for k, v in report.sources.items()}.get(table.casefold())
-        return f"không có dòng SQL ({source.kind if source else 'không rõ'})"
-    if entry.level == "full":
-        return "có SQL đủ"
-    return f"dừng {entry.stop or '-'}"
+def _check_plain(text):
+    return " ".join(str(text).casefold().split())
 
 
-def kiem5(reports, max_tokens):
-    dax = {}  # (báo cáo, bảng) -> dòng SQL của bảng DAX chưa dịch
-    rls = {}  # (báo cáo, bảng) -> dòng SQL của bảng điền tay có phân quyền
-    for report in reports:
-        for entry in report.table_sql.values():
-            key = (report.report_id, entry.pbi_table.casefold())
-            if entry.dax_function is not None and entry.level == "pbi":
-                dax[key] = (report, entry)
-            if entry.stop == "inline_rls":
-                rls[key] = (report, entry)
-    dax_trees, rls_trees = Counter(), Counter()
-    rls_with_cols, rls_cols, rls_hint_cols = Counter(), defaultdict(set), defaultdict(set)
-    ctx_trees = ctx_tiles = trees = 0
-    ctx_names, ctx_plans, ctx_tile_keys = Counter(), Counter(), set()
-    for report in reports:
-        for page in report.pages:
-            for tile in face.number_tiles(page):
-                if tile.layout is None:
+def _check_report(search, allowed, wanted):
+    reports = search.formula_reports(allowed)
+    names = search.report_names([r.report_id for r in reports], allowed)
+    key = _check_plain(wanted)
+    found = [r for r in reports if _check_plain(r.report_id) == key] or [
+        r for r in reports if _check_plain(names.get(r.report_id, "")) == key
+    ]
+    if not found:
+        raise ValueError("Không thấy báo cáo ghi ở CHECK_REPORT: ghi đúng tên hoặc report_id.")
+    if len(found) > 1:
+        raise ValueError("Có nhiều báo cáo cùng tên: ghi report_id vào CHECK_REPORT.")
+    return found[0]
+
+
+def _check_where(visual, page):
+    if visual.is_hidden:
+        how = "cả group bị ẩn" if visual.hidden_by == "group" else "chính nó bị ẩn"
+        return f"BỊ ẨN ({how})"
+    box, size = visual.layout, page.face
+    if box is None:
+        return "không có vị trí"
+    text = f"x={box.x:.0f}, y={box.y:.0f}, rộng {box.width:.0f}, cao {box.height:.0f}"
+    if size.width and size.height:
+        text += f" (trang {size.width:.0f} x {size.height:.0f})"
+        if (
+            box.x + box.width <= 0
+            or box.y + box.height <= 0
+            or box.x >= size.width
+            or box.y >= size.height
+        ):
+            text += " · NẰM NGOÀI TRANG"
+    if box.width < 5 or box.height < 5:
+        text += " · RẤT NHỎ"
+    return text
+
+
+def _check_slicer_lines(report, page, tile, column):
+    by_id = {v.visual_id: v for v in page.visuals}
+    lines = []
+    for item in face.tile_filters(report, page, tile):
+        on = _check_plain(f"{item.text.table}[{item.text.column}]")
+        if on != _check_plain(column) or item.slicer_id is None:
+            continue
+        slicer = by_id.get(item.slicer_id)
+        if slicer is None:
+            lines.append("      slicer: không thấy trên trang")
+            continue
+        group = f" · trong group '{slicer.group}'" if slicer.group else ""
+        title = slicer.title or "(không tiêu đề)"
+        lines.append(f"      slicer: '{title}' · {_check_where(slicer, page)}{group}")
+        lines.append(f"      lúc lưu đang chọn: {item.text.description}")
+    return lines
+
+
+def _check_lines(search, allowed, wanted, question, page_name, max_tokens):
+    report = _check_report(search, allowed, wanted)
+    lines, tiles = [], 0
+    for page in report.pages:
+        if page_name.strip() and _check_plain(page.name) != _check_plain(page_name):
+            continue
+        for tile in face.number_tiles(page):
+            words = face.tile_words(report, page, tile).shown
+            for field in tile.fields:
+                if field.kind != "measure":
                     continue
-                for field in tile.fields:
-                    measure_name = field_measure(report, field)
-                    if measure_name is None:
-                        continue
-                    target = loc.FormulaTarget(
-                        report_id=report.report_id,
-                        measure_name=measure_name,
-                        calc_item=None,
-                        page_id=page.page_id,
-                        visual_id=tile.visual_id,
-                        chart_choices=(),
-                        found_by="image",
-                        image_text=None,
+                target = FormulaTarget(
+                    report_id=report.report_id,
+                    measure_name=field.name,
+                    calc_item=None,
+                    page_id=page.page_id,
+                    visual_id=tile.visual_id,
+                    chart_choices=(),
+                    found_by="question",
+                    image_text=None,
+                )
+                try:
+                    tree = build_tree(
+                        report, target, question=question, image_text=None, max_tokens=max_tokens
                     )
-                    try:
-                        tree = build_tree(
-                            report, target, question="", image_text=None, max_tokens=max_tokens
-                        )
-                    except ValueError:
-                        continue
-                    trees += 1
-                    for supply in tree.supply:
-                        key = (report.report_id, supply.table.casefold())
-                        if key in dax:
-                            dax_trees[key] += 1
-                        if key in rls:
-                            rls_trees[key] += 1
-                            rls_with_cols[key] += bool(supply.columns)
-                            for column, _type in supply.columns:
-                                rls_cols[key].add(column.casefold())
-                                if any(h in column.casefold() for h in _EMAIL_HINTS):
-                                    rls_hint_cols[key].add(column.casefold())
-                    names = {
-                        u.detail.upper()
-                        for level in tree.levels
-                        for u in level.untranslatable
-                        if u.code == "context_function"
-                    }
-                    if names:
-                        ctx_trees += 1
-                        ctx_names.update(names)
-                        plan = sql_plan(tree)
-                        as_tile = any(c.policy == "as_tile" for c in plan.caveats)
-                        note = " (viết theo ô, cần kiểm)" if as_tile else ""
-                        ctx_plans[plan.status + note] += 1
-                        ctx_tile_keys.add((report.report_id, page.page_id, tile.visual_id))
-    ctx_tiles = len(ctx_tile_keys)
-    out = [f"Cây công thức dựng được (như ô 6): {trees}"]
-    out.append(f"K1. Bảng DAX chưa dịch: {len(dax)}")
-    order = sorted(dax, key=lambda k: -dax_trees[k])
-    for n, key in enumerate(order, 1):
-        report, entry = dax[key]
-        inputs = Counter(_input_status(report, t) for t in entry.built_from)
-        listed = " · ".join(f"{s} {c}" for s, c in inputs.most_common()) or "không đọc bảng nào"
-        out.append(
-            f"  D{n}: {entry.stop}:{entry.stop_detail or '-'}:{entry.dax_function} · "
-            f"cây cần bảng này {dax_trees[key]} · bảng đầu vào {len(entry.built_from)}: {listed}"
-        )
-    names = Counter(key[1] for key in rls)
-    out.append(
-        f"K2. Bảng điền tay có phân quyền: {len(rls)} (theo báo cáo) · tên khác nhau {len(names)}"
-        f" · cùng tên ở nhiều báo cáo {sum(1 for c in names.values() if c > 1)}"
-    )
-    for n, key in enumerate(sorted(rls, key=lambda k: -rls_trees[k]), 1):
-        out.append(
-            f"  R{n}: cây cần bảng này {rls_trees[key]} · trong đó lấy cột của bảng "
-            f"{rls_with_cols[key]} · chỉ nằm trên đường nối {rls_trees[key] - rls_with_cols[key]}"
-            f" · số cột được dùng {len(rls_cols[key])} · cột tên giống email/tài khoản "
-            f"{len(rls_hint_cols[key])}"
-        )
-    plans = " · ".join(f"{s} {c}" for s, c in ctx_plans.most_common()) or "-"
-    funcs = " · ".join(f"{s} {c}" for s, c in ctx_names.most_common()) or "-"
-    out.append(f"K3. Hàm tính theo ô: cây {ctx_trees} · ô {ctx_tiles} · SQL: {plans}")
-    out.append(f"  theo hàm (số cây): {funcs}")
-    return out
+                except ValueError:
+                    continue
+                picked = [level for level in tree.levels if level.branch is not None]
+                if not picked:
+                    continue
+                tiles += 1
+                lines.append(
+                    f"Trang '{page.name}' · ô '{' / '.join(words[:3])}' · chỉ tiêu {field.name}"
+                )
+                for level in picked:
+                    branch = level.branch
+                    source = _CHECK_SOURCE_WORDS.get(branch.source, branch.source)
+                    lines.append(
+                        f"  {level.name}: chọn theo cột {branch.column} = '{branch.value}' · "
+                        f"lấy từ: {source}"
+                    )
+                    if branch.source in ("slicer", "default"):
+                        lines.extend(_check_slicer_lines(report, page, tile, branch.column))
+                    others = list(branch.other_values)
+                    more = (
+                        f" … (+{len(others) - _CHECK_MAX_OTHERS})"
+                        if len(others) > _CHECK_MAX_OTHERS
+                        else ""
+                    )
+                    lines.append(
+                        f"      các chỉ tiêu khác ô này hiện được ({len(others)}): "
+                        f"{', '.join(others[:_CHECK_MAX_OTHERS])}{more}"
+                    )
+    lines.append(f"Xong: {tiles} ô có công thức chọn chỉ tiêu theo một cột.")
+    return lines
 
 
-if __name__ == "__main__":
-    _config = load_agent_config()
-    _search = KnowledgeSearch.from_config(
-        dataclasses.replace(_config.retrieval, refresh_seconds=0)
+if not CHECK_REPORT.strip():
+    print("Điền tên báo cáo vào CHECK_REPORT rồi chạy lại ô này.")
+else:
+    _check_config = load_agent_config()
+    _check_search = KnowledgeSearch.from_config(
+        dataclasses.replace(_check_config.retrieval, refresh_seconds=0)
     )
-    _reports = _search.formula_reports(AllowedDivisions.parse(DIVISIONS))
-    print("\n".join(kiem5(_reports, _config.formula_tree_max_tokens)))
+    print(
+        "\n".join(
+            _check_lines(
+                _check_search,
+                AllowedDivisions.parse(DIVISIONS),
+                CHECK_REPORT,
+                CHECK_QUESTION,
+                CHECK_PAGE,
+                _check_config.formula_tree_max_tokens,
+            )
+        )
+    )
