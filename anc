@@ -1,106 +1,89 @@
-# Vì sao khung tên ngay trên ô chưa được gắn vào ô: in số đo và lý do theo đúng luật của bot.
-# Không gọi model, không ghi gì. Chỉ in số và tên anh ghi: chụp gửi được.
+# Đếm khung chữ chưa gắn trên mọi báo cáo của DIVISIONS: nằm phía nào so với ô số gần nhất,
+# cách bao xa. Không gọi model, không ghi gì. Chỉ in số: chụp gửi được.
 import dataclasses
+from collections import Counter
 
 from chatbot.config import load_agent_config
 from chatbot.formula import face
 from chatbot.ingestion.powerbi import report_common as rc
 from chatbot.knowledge import AllowedDivisions, KnowledgeSearch
-from chatbot.textnorm import contains_phrase, normalize_name
 
-CHECK_REPORT = ""  # tên hoặc report_id, như SKETCH_REPORT ở ô 5 (không in ra)
-CHECK_NAMES = ["NTB ACTIVE (#CUS)", "PRODUCT/CUS (#PRODUCT)", "TOI/CUS (Mn)"]  # tên trên báo cáo
+_CHECK_BANDS = ((0.05, "≤5%"), (0.10, "5–10%"), (0.20, "10–20%"), (0.50, "20–50%"))
+_CHECK_SIDES = ("nằm trên ô", "nằm trái ô", "nằm phải ô", "nằm dưới ô")
 
 
-def _check_report(search, allowed, wanted):
+def _check_band(share):
+    return next((name for top, name in _CHECK_BANDS if share <= top), "xa hơn")
+
+
+def _check_place(box, tiles):
+    """(side, band) of ``box`` against the nearest number tile; the band is the gap as a share
+    of the tile's height (above, below) or width (left, right)."""
+    best = None
+    for tile in tiles:
+        other = tile.layout
+        if other is None:
+            continue
+        gap_x = max(other.x - (box.x + box.width), box.x - (other.x + other.width), 0)
+        gap_y = max(other.y - (box.y + box.height), box.y - (other.y + other.height), 0)
+        size = (gap_x**2 + gap_y**2) ** 0.5
+        if best is None or size < best[0]:
+            best = (size, gap_x, gap_y, other)
+    if best is None:
+        return "trang không có ô số", None
+    _, gap_x, gap_y, other = best
+    if gap_x == 0 and gap_y == 0:
+        return "chồng lên ô", None
+    if gap_x == 0:
+        side = "nằm trên ô" if box.y + box.height <= other.y else "nằm dưới ô"
+        return side, _check_band(gap_y / other.height if other.height else 1)
+    if gap_y == 0:
+        side = "nằm trái ô" if box.x + box.width <= other.x else "nằm phải ô"
+        return side, _check_band(gap_x / other.width if other.width else 1)
+    return "chéo góc ô", None
+
+
+def _check_lines(search, allowed):
+    found, other, skipped = Counter(), Counter(), Counter()
     reports = search.formula_reports(allowed)
-    names = search.report_names([r.report_id for r in reports], allowed)
-    key = " ".join(wanted.casefold().split())
-    found = [r for r in reports if r.report_id.casefold() == key] or [
-        r for r in reports if " ".join(names.get(r.report_id, "").casefold().split()) == key
-    ]
-    if not found:
-        raise ValueError("Không thấy báo cáo ghi ở CHECK_REPORT: ghi đúng tên hoặc report_id.")
-    if len(found) > 1:
-        raise ValueError("Có nhiều báo cáo cùng tên: ghi report_id vào CHECK_REPORT.")
-    return found[0]
-
-
-def _check_below(box, tiles):
-    """The number tile right under ``box`` (some stretch of it under the words), nearest first."""
-    under = [
-        tile
-        for tile in tiles
-        if tile.layout is not None
-        and not (box.x + box.width < tile.layout.x or box.x > tile.layout.x + tile.layout.width)
-        and box.y + box.height / 2 <= tile.layout.y + tile.layout.height
-    ]
-    return min(under, key=lambda t: abs(t.layout.y - (box.y + box.height)), default=None)
-
-
-def _check_why(placed, tile):
-    """Why the bot's rule (report_common._names, _short_line) leaves the words off the tile."""
-    words, box, place = placed.words, placed.layout, tile.layout
-    reasons = []
-    if rc._short_line(words) is None:
-        lines = len(words.strip().splitlines())
-        reasons.append(f"chữ {lines} dòng, {len(words.strip())} ký tự (luật: 1 dòng, tối đa 60)")
-    if placed.is_hidden != tile.is_hidden:
-        reasons.append("khung và ô không cùng ẩn/hiện")
-    if not rc._names(box, place):
-        gap = place.y - (box.y + box.height)
-        touch = place.height * rc._TOUCH_SHARE
-        tall = place.height * rc._MAX_LABEL_HEIGHT_SHARE
-        if box.height > place.height:
-            reasons.append("khung cao hơn ô")
-        else:
-            reasons.append(
-                f"cách {gap:.1f} > {touch:.1f} (5% chiều cao ô) và "
-                + (
-                    f"khung cao {box.height:.0f} > {tall:.0f} (60% ô)"
-                    if box.height > tall
-                    else f"cách {gap:.1f} > khung cao {box.height:.0f}"
-                )
-            )
-    return reasons or ["luật gắn được (lỗi ở chỗ khác)"]
-
-
-def _check_lines(search, allowed, wanted, asked):
-    report = _check_report(search, allowed, wanted)
-    lines = []
-    for page_number, page in enumerate(report.pages, start=1):
-        tiles = face.number_tiles(page)
-        used = {word for v in page.visuals for word in v.labels}
-        for placed in page.face.words:
-            if not placed.words or placed.words in used or placed.layout is None:
-                continue
-            text = normalize_name(placed.words).split()
-            for name in asked:
-                if not contains_phrase(text, normalize_name(name).split()):
+    for report in reports:
+        for page in report.pages:
+            tiles = face.number_tiles(page)
+            used_words = {word for v in page.visuals for word in v.labels}
+            used_measures = {m for v in page.visuals for m in v.label_measures}
+            for placed in page.face.words:
+                if placed.words_measure in used_measures or placed.words in used_words:
                     continue
-                tile = _check_below(placed.layout, tiles)
-                if tile is None:
-                    lines.append(f'"{name}" · trang {page_number}: không có ô số ngay dưới khung')
+                if placed.is_hidden:
+                    skipped["ẩn"] += 1
                     continue
-                lines.append(
-                    f'"{name}" · trang {page_number} · khung cao {placed.layout.height:.0f}, '
-                    f"ô dưới cao {tile.layout.height:.0f} → không gắn vì: "
-                    + "; ".join(_check_why(placed, tile))
-                )
-    return lines or ["Không có khung chữ chưa gắn nào mang trọn tên anh ghi."]
+                if not placed.words_measure and rc._short_line(placed.words) is None:
+                    skipped["chữ dài hoặc nhiều dòng"] += 1
+                    continue
+                if placed.layout is None:
+                    skipped["không có vị trí"] += 1
+                    continue
+                side, band = _check_place(placed.layout, tiles)
+                if band is None:
+                    other[side] += 1
+                else:
+                    found[(side, band)] += 1
+    total = sum(found.values()) + sum(other.values())
+    lines = [f"Báo cáo: {len(reports)} · khung chữ chưa gắn, hiện, một dòng ngắn: {total}"]
+    bands = [name for _, name in _CHECK_BANDS] + ["xa hơn"]
+    lines.append("Cách ô (theo % chiều cao ô nếu ở trên/dưới, % bề ngang ô nếu ở bên):")
+    for side in _CHECK_SIDES:
+        counts = " · ".join(f"{band} {found[(side, band)]}" for band in bands)
+        lines.append(f"  {side}: {counts}")
+    for side, count in sorted(other.items()):
+        lines.append(f"  {side}: {count}")
+    skipped_text = " · ".join(f"{key} {count}" for key, count in sorted(skipped.items()))
+    lines.append(f"Không tính: {skipped_text or 'không có'}")
+    return lines
 
 
-if not CHECK_REPORT.strip():
-    print("Điền tên báo cáo vào CHECK_REPORT rồi chạy lại ô này.")
-else:
-    _check_config = load_agent_config()
-    _check_search = KnowledgeSearch.from_config(
-        dataclasses.replace(_check_config.retrieval, refresh_seconds=0)
-    )
-    print(
-        "\n".join(
-            _check_lines(
-                _check_search, AllowedDivisions.parse(DIVISIONS), CHECK_REPORT, CHECK_NAMES
-            )
-        )
-    )
+_check_config = load_agent_config()
+_check_search = KnowledgeSearch.from_config(
+    dataclasses.replace(_check_config.retrieval, refresh_seconds=0)
+)
+print("\n".join(_check_lines(_check_search, AllowedDivisions.parse(DIVISIONS))))
