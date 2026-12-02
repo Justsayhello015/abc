@@ -1,23 +1,15 @@
-# Kiểm khung tên: chữ trên trang có tên anh ghi nằm ở đâu, đã gắn vào ô số chưa.
-# Không gọi model, không ghi gì. Không in tên báo cáo, trang, bảng, cột: chụp gửi được.
+# Vì sao khung tên ngay trên ô chưa được gắn vào ô: in số đo và lý do theo đúng luật của bot.
+# Không gọi model, không ghi gì. Chỉ in số và tên anh ghi: chụp gửi được.
 import dataclasses
 
 from chatbot.config import load_agent_config
 from chatbot.formula import face
+from chatbot.ingestion.powerbi import report_common as rc
 from chatbot.knowledge import AllowedDivisions, KnowledgeSearch
 from chatbot.textnorm import contains_phrase, normalize_name
 
 CHECK_REPORT = ""  # tên hoặc report_id, như SKETCH_REPORT ở ô 5 (không in ra)
 CHECK_NAMES = ["NTB ACTIVE (#CUS)", "PRODUCT/CUS (#PRODUCT)", "TOI/CUS (Mn)"]  # tên trên báo cáo
-_CHECK_MAX_LINES = 4  # mỗi tên in tối đa ngần này khung
-
-
-def _check_words(text):
-    return normalize_name(text).split()
-
-
-def _check_inside(part, whole):
-    return contains_phrase(_check_words(whole), _check_words(part))
 
 
 def _check_report(search, allowed, wanted):
@@ -34,67 +26,68 @@ def _check_report(search, allowed, wanted):
     return found[0]
 
 
-def _check_nearest(box, tiles):
-    """The number tile closest to ``box``: which side the words sit on, and the gap."""
-    best = None
-    for tile in tiles:
-        other = tile.layout
-        if other is None:
-            continue
-        gap_x = max(other.x - (box.x + box.width), box.x - (other.x + other.width), 0)
-        gap_y = max(other.y - (box.y + box.height), box.y - (other.y + other.height), 0)
-        if gap_x == 0 and gap_y == 0:
-            side = "chồng lên ô"
-        elif gap_y >= gap_x:
-            side = "nằm trên ô" if box.y + box.height <= other.y else "nằm dưới ô"
+def _check_below(box, tiles):
+    """The number tile right under ``box`` (some stretch of it under the words), nearest first."""
+    under = [
+        tile
+        for tile in tiles
+        if tile.layout is not None
+        and not (box.x + box.width < tile.layout.x or box.x > tile.layout.x + tile.layout.width)
+        and box.y + box.height / 2 <= tile.layout.y + tile.layout.height
+    ]
+    return min(under, key=lambda t: abs(t.layout.y - (box.y + box.height)), default=None)
+
+
+def _check_why(placed, tile):
+    """Why the bot's rule (report_common._names, _short_line) leaves the words off the tile."""
+    words, box, place = placed.words, placed.layout, tile.layout
+    reasons = []
+    if rc._short_line(words) is None:
+        lines = len(words.strip().splitlines())
+        reasons.append(f"chữ {lines} dòng, {len(words.strip())} ký tự (luật: 1 dòng, tối đa 60)")
+    if placed.is_hidden != tile.is_hidden:
+        reasons.append("khung và ô không cùng ẩn/hiện")
+    if not rc._names(box, place):
+        gap = place.y - (box.y + box.height)
+        touch = place.height * rc._TOUCH_SHARE
+        tall = place.height * rc._MAX_LABEL_HEIGHT_SHARE
+        if box.height > place.height:
+            reasons.append("khung cao hơn ô")
         else:
-            side = "nằm trái ô" if box.x + box.width <= other.x else "nằm phải ô"
-        size = (gap_x**2 + gap_y**2) ** 0.5
-        if best is None or size < best[0]:
-            best = (size, f"{side}, cách {size:.0f}")
-    return "không có ô số trên trang" if best is None else best[1]
+            reasons.append(
+                f"cách {gap:.1f} > {touch:.1f} (5% chiều cao ô) và "
+                + (
+                    f"khung cao {box.height:.0f} > {tall:.0f} (60% ô)"
+                    if box.height > tall
+                    else f"cách {gap:.1f} > khung cao {box.height:.0f}"
+                )
+            )
+    return reasons or ["luật gắn được (lỗi ở chỗ khác)"]
 
 
 def _check_lines(search, allowed, wanted, asked):
     report = _check_report(search, allowed, wanted)
-    found = {name: [] for name in asked}
-    images = 0
-    for page_number, page in enumerate(report.pages, start=1):
-        images += sum(code == "image" for code in page.face.unread)
-        tiles = face.number_tiles(page)
-        used_words = {word for v in page.visuals for word in v.labels}
-        used_measures = {m for v in page.visuals for m in v.label_measures}
-        for placed in page.face.words:
-            texts = [placed.words] if placed.words else []
-            if placed.words_measure:
-                texts += list(face.possible_words(report, placed.words_measure))
-            for name in asked:
-                if any(_check_inside(name, text) for text in texts):
-                    how = "trọn tên"
-                elif any(len(_check_words(t)) >= 2 and _check_inside(t, name) for t in texts):
-                    how = "một phần tên"
-                else:
-                    continue
-                attached = placed.words_measure in used_measures or any(
-                    text in used_words for text in texts
-                )
-                where = "không có vị trí"
-                if placed.layout is not None:
-                    where = _check_nearest(placed.layout, tiles)
-                found[name].append(
-                    f"trang {page_number} · {placed.kind}"
-                    + (" fx" if placed.words_measure else "")
-                    + (" ẩn" if placed.is_hidden else "")
-                    + f" · {how} · {'ĐÃ GẮN' if attached else 'CHƯA GẮN'} · {where}"
-                )
     lines = []
-    for name in asked:
-        lines.append(f'Tên "{name}": {len(found[name])} khung chữ trên trang')
-        lines.extend(f"  {line}" for line in found[name][:_CHECK_MAX_LINES])
-        if len(found[name]) > _CHECK_MAX_LINES:
-            lines.append(f"  … và {len(found[name]) - _CHECK_MAX_LINES} khung nữa")
-    lines.append(f"Khung là ảnh trên cả báo cáo (không đọc được chữ): {images}")
-    return lines
+    for page_number, page in enumerate(report.pages, start=1):
+        tiles = face.number_tiles(page)
+        used = {word for v in page.visuals for word in v.labels}
+        for placed in page.face.words:
+            if not placed.words or placed.words in used or placed.layout is None:
+                continue
+            text = normalize_name(placed.words).split()
+            for name in asked:
+                if not contains_phrase(text, normalize_name(name).split()):
+                    continue
+                tile = _check_below(placed.layout, tiles)
+                if tile is None:
+                    lines.append(f'"{name}" · trang {page_number}: không có ô số ngay dưới khung')
+                    continue
+                lines.append(
+                    f'"{name}" · trang {page_number} · khung cao {placed.layout.height:.0f}, '
+                    f"ô dưới cao {tile.layout.height:.0f} → không gắn vì: "
+                    + "; ".join(_check_why(placed, tile))
+                )
+    return lines or ["Không có khung chữ chưa gắn nào mang trọn tên anh ghi."]
 
 
 if not CHECK_REPORT.strip():
