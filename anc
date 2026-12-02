@@ -1,28 +1,15 @@
-# Kiểm gọn: chỉ in số đếm và các chữ nằm trong tên anh ghi. Không gọi model, không ghi gì.
-# Không in tên báo cáo, trang, bảng, cột, slicer: chụp gửi được.
+# Kiểm khung tên: chữ trên trang có tên anh ghi nằm ở đâu, đã gắn vào ô số chưa.
+# Không gọi model, không ghi gì. Không in tên báo cáo, trang, bảng, cột: chụp gửi được.
 import dataclasses
-from collections import Counter
 
 from chatbot.config import load_agent_config
 from chatbot.formula import face
-from chatbot.formula.locate import FormulaTarget
-from chatbot.formula.tree import build_tree
 from chatbot.knowledge import AllowedDivisions, KnowledgeSearch
 from chatbot.textnorm import contains_phrase, normalize_name
 
 CHECK_REPORT = ""  # tên hoặc report_id, như SKETCH_REPORT ở ô 5 (không in ra)
 CHECK_NAMES = ["NTB ACTIVE (#CUS)", "PRODUCT/CUS (#PRODUCT)", "TOI/CUS (Mn)"]  # tên trên báo cáo
-
-_CHECK_SOURCE_WORDS = {
-    "formula": "công thức tầng trên",
-    "filter": "lọc cố định",
-    "bookmark": "bookmark",
-    "question": "câu hỏi",
-    "image": "ảnh",
-    "slicer": "slicer",
-    "default": "slicer không chọn gì",
-    "assumed": "đoán",
-}
+_CHECK_MAX_LINES = 4  # mỗi tên in tối đa ngần này khung
 
 
 def _check_words(text):
@@ -30,7 +17,6 @@ def _check_words(text):
 
 
 def _check_inside(part, whole):
-    """``part`` written whole inside ``whole``, as the bot reads a label in a question."""
     return contains_phrase(_check_words(whole), _check_words(part))
 
 
@@ -48,150 +34,66 @@ def _check_report(search, allowed, wanted):
     return found[0]
 
 
-def _check_place(report, page, tile, column):
-    """Where the value of the pick-a-metric column comes from, in a few words."""
-    by_id = {v.visual_id: v for v in page.visuals}
-    places = set()
-    for item in face.tile_filters(report, page, tile):
-        if normalize_name(f"{item.text.table}[{item.text.column}]") != normalize_name(column):
+def _check_nearest(box, tiles):
+    """The number tile closest to ``box``: which side the words sit on, and the gap."""
+    best = None
+    for tile in tiles:
+        other = tile.layout
+        if other is None:
             continue
-        slicer = None if item.slicer_id is None else by_id.get(item.slicer_id)
-        if item.slicer_id is None:
-            places.add("lọc cố định")
-        elif slicer is None:
-            places.add("slicer không có trên trang (đồng bộ từ trang khác?)")
-        elif slicer.is_hidden:
-            how = "cả group bị ẩn" if slicer.hidden_by == "group" else "chính nó bị ẩn"
-            places.add(f"slicer bị ẩn ({how})")
-        elif slicer.layout is None:
-            places.add("slicer không có vị trí")
+        gap_x = max(other.x - (box.x + box.width), box.x - (other.x + other.width), 0)
+        gap_y = max(other.y - (box.y + box.height), box.y - (other.y + other.height), 0)
+        if gap_x == 0 and gap_y == 0:
+            side = "chồng lên ô"
+        elif gap_y >= gap_x:
+            side = "nằm trên ô" if box.y + box.height <= other.y else "nằm dưới ô"
         else:
-            box, size = slicer.layout, page.face
-            off_page = bool(size.width and size.height) and (
-                box.x + box.width <= 0
-                or box.y + box.height <= 0
-                or box.x >= size.width
-                or box.y >= size.height
-            )
-            if off_page:
-                places.add("slicer nằm ngoài trang")
-            elif box.width < 5 or box.height < 5:
-                places.add("slicer rất nhỏ")
-            else:
-                places.add("slicer hiện trên trang" + (" (trong group)" if slicer.group else ""))
-    return " + ".join(sorted(places)) or "không có slicer hay lọc"
+            side = "nằm trái ô" if box.x + box.width <= other.x else "nằm phải ô"
+        size = (gap_x**2 + gap_y**2) ** 0.5
+        if best is None or size < best[0]:
+            best = (size, f"{side}, cách {size:.0f}")
+    return "không có ô số trên trang" if best is None else best[1]
 
 
-def _check_branches(report, page, tile, measure, question, max_tokens):
-    """Each level of the tile's formula that picks a branch, by level id."""
-    target = FormulaTarget(
-        report_id=report.report_id,
-        measure_name=measure,
-        calc_item=None,
-        page_id=page.page_id,
-        visual_id=tile.visual_id,
-        chart_choices=(),
-        found_by="question",
-        image_text=None,
-    )
-    try:
-        tree = build_tree(report, target, question=question, image_text=None, max_tokens=max_tokens)
-    except ValueError:
-        return {}
-    return {level.level_id: level.branch for level in tree.levels if level.branch is not None}
-
-
-def _check_outcome(branch):
-    """How a branch was picked. A label is shown only when the question picked it: it is then
-    written in the question, so it holds only words of CHECK_NAMES."""
-    if branch is None:
-        return "không chọn được"
-    source = _CHECK_SOURCE_WORDS.get(branch.source, branch.source)
-    if branch.source == "question":
-        return f'{source} → "{normalize_name(branch.value)}"'
-    return source
-
-
-def _check_counts(counter):
-    return " · ".join(f"{key} {count}" for key, count in counter.most_common()) or "không có"
-
-
-def _check_lines(search, allowed, wanted, asked, max_tokens):
+def _check_lines(search, allowed, wanted, asked):
     report = _check_report(search, allowed, wanted)
-    together_question = ", ".join(asked)
-    inside = {name: Counter() for name in asked}  # labels written inside the name -> tiles
-    sharing = {name: set() for name in asked}  # labels with a word of the name, not inside it
-    on_face = {name: Counter() for name in asked}
-    alone, place, single, together = Counter(), Counter(), Counter(), Counter()
-    tiles, plain_named, pages = 0, 0, set()
+    found = {name: [] for name in asked}
+    images = 0
     for page_number, page in enumerate(report.pages, start=1):
-        for tile in face.number_tiles(page):
-            words = face.tile_words(report, page, tile)
-            named = False
+        images += sum(code == "image" for code in page.face.unread)
+        tiles = face.number_tiles(page)
+        used_words = {word for v in page.visuals for word in v.labels}
+        used_measures = {m for v in page.visuals for m in v.label_measures}
+        for placed in page.face.words:
+            texts = [placed.words] if placed.words else []
+            if placed.words_measure:
+                texts += list(face.possible_words(report, placed.words_measure))
             for name in asked:
-                for kind, texts in (
-                    ("hiện", words.shown),
-                    ("ẩn", words.hidden),
-                    ("chữ fx có thể hiện", words.possible),
-                ):
-                    if any(_check_inside(name, text) for text in texts):
-                        on_face[name][kind] += 1
-                        named = True
-                    elif any(
-                        len(_check_words(text)) >= 2 and _check_inside(text, name) for text in texts
-                    ):
-                        on_face[name][f"{kind}, một phần tên"] += 1
-                        named = True
-            picks_any = False
-            for field in (f for f in tile.fields if f.kind == "measure"):
-                base = _check_branches(report, page, tile, field.name, "", max_tokens)
-                picks_any = picks_any or bool(base)
-                both = None
-                for level_id, branch in base.items():
-                    labels = {normalize_name(v) for v in (branch.value, *branch.other_values)}
-                    can = []
-                    for name in asked:
-                        found = [label for label in labels if label and _check_inside(label, name)]
-                        inside[name].update(found)
-                        name_words = set(_check_words(name))
-                        sharing[name].update(
-                            label
-                            for label in labels
-                            if label not in found and name_words & set(label.split())
-                        )
-                        if found:
-                            can.append(name)
-                    if not can:
-                        continue
-                    tiles += 1
-                    pages.add(page_number)
-                    if both is None:
-                        both = _check_branches(
-                            report, page, tile, field.name, together_question, max_tokens
-                        )
-                    alone[_check_outcome(branch)] += 1
-                    place[_check_place(report, page, tile, branch.column)] += 1
-                    together[_check_outcome(both.get(level_id))] += 1
-                    for name in can:
-                        one = _check_branches(report, page, tile, field.name, name, max_tokens)
-                        single[f'"{name}" → {_check_outcome(one.get(level_id))}'] += 1
-            plain_named += named and not picks_any
+                if any(_check_inside(name, text) for text in texts):
+                    how = "trọn tên"
+                elif any(len(_check_words(t)) >= 2 and _check_inside(t, name) for t in texts):
+                    how = "một phần tên"
+                else:
+                    continue
+                attached = placed.words_measure in used_measures or any(
+                    text in used_words for text in texts
+                )
+                where = "không có vị trí"
+                if placed.layout is not None:
+                    where = _check_nearest(placed.layout, tiles)
+                found[name].append(
+                    f"trang {page_number} · {placed.kind}"
+                    + (" fx" if placed.words_measure else "")
+                    + (" ẩn" if placed.is_hidden else "")
+                    + f" · {how} · {'ĐÃ GẮN' if attached else 'CHƯA GẮN'} · {where}"
+                )
     lines = []
     for name in asked:
-        found = ", ".join(f'"{label}" ({n} ô)' for label, n in inside[name].most_common())
-        lines.append(f'Tên "{name}":')
-        lines.append(f"  nhãn công thức nằm trong tên: {found or 'KHÔNG CÓ'}")
-        lines.append(f"  nhãn khác có chung chữ với tên (không in): {len(sharing[name])}")
-        lines.append(f"  ô có tên này trên mặt ô: {_check_counts(on_face[name])}")
-    lines.append(f"Ô có công thức chọn chỉ tiêu theo cột, nhãn khớp tên anh ghi: {tiles}")
-    if tiles:
-        lines.append(f"  câu không nêu tên, bot chọn theo: {_check_counts(alone)}")
-        lines.append(f"  slicer/lọc của cột chọn chỉ tiêu: {_check_counts(place)}")
-        lines.append("  câu nêu 1 tên, bot chọn theo:")
-        lines.extend(f"    {key}: {n}" for key, n in sorted(single.items()))
-        lines.append(f"  câu nêu cả {len(asked)} tên, bot chọn theo: {_check_counts(together)}")
-    lines.append(f"Ô có tên anh ghi mà không chọn chỉ tiêu theo cột: {plain_named}")
-    lines.append(f"Số trang có ô chọn chỉ tiêu khớp tên: {len(pages)}")
+        lines.append(f'Tên "{name}": {len(found[name])} khung chữ trên trang')
+        lines.extend(f"  {line}" for line in found[name][:_CHECK_MAX_LINES])
+        if len(found[name]) > _CHECK_MAX_LINES:
+            lines.append(f"  … và {len(found[name]) - _CHECK_MAX_LINES} khung nữa")
+    lines.append(f"Khung là ảnh trên cả báo cáo (không đọc được chữ): {images}")
     return lines
 
 
@@ -205,11 +107,7 @@ else:
     print(
         "\n".join(
             _check_lines(
-                _check_search,
-                AllowedDivisions.parse(DIVISIONS),
-                CHECK_REPORT,
-                CHECK_NAMES,
-                _check_config.formula_tree_max_tokens,
+                _check_search, AllowedDivisions.parse(DIVISIONS), CHECK_REPORT, CHECK_NAMES
             )
         )
     )
