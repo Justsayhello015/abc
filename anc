@@ -1,5 +1,5 @@
-# Kiểm gọn: chỉ in số đếm (khoảng 10 dòng). Không gọi model, không ghi gì.
-# Phần in ra không có tên báo cáo, trang, bảng, cột, slicer hay chỉ tiêu: chụp gửi được.
+# Kiểm gọn: chỉ in số đếm và các chữ nằm trong tên anh ghi. Không gọi model, không ghi gì.
+# Không in tên báo cáo, trang, bảng, cột, slicer: chụp gửi được.
 import dataclasses
 from collections import Counter
 
@@ -8,10 +8,10 @@ from chatbot.formula import face
 from chatbot.formula.locate import FormulaTarget
 from chatbot.formula.tree import build_tree
 from chatbot.knowledge import AllowedDivisions, KnowledgeSearch
-from chatbot.textnorm import has_phrase, normalize_name
+from chatbot.textnorm import contains_phrase, normalize_name
 
 CHECK_REPORT = ""  # tên hoặc report_id, như SKETCH_REPORT ở ô 5 (không in ra)
-CHECK_NAMES = ["NTB active", "Product/Cus", "TOI/Cus"]  # các chỉ tiêu anh đã hỏi bot
+CHECK_NAMES = ["NTB ACTIVE (#CUS)", "PRODUCT/CUS (#PRODUCT)", "TOI/CUS (Mn)"]  # tên trên báo cáo
 
 _CHECK_SOURCE_WORDS = {
     "formula": "công thức tầng trên",
@@ -23,8 +23,15 @@ _CHECK_SOURCE_WORDS = {
     "default": "slicer không chọn gì",
     "assumed": "đoán",
 }
-_CHECK_ALL = "mọi ô hiện được các chỉ tiêu này"
-_CHECK_NAMED = "ô có tên anh ghi trên mặt ô"
+
+
+def _check_words(text):
+    return normalize_name(text).split()
+
+
+def _check_inside(part, whole):
+    """``part`` written whole inside ``whole``, as the bot reads a label in a question."""
+    return contains_phrase(_check_words(whole), _check_words(part))
 
 
 def _check_report(search, allowed, wanted):
@@ -94,10 +101,15 @@ def _check_branches(report, page, tile, measure, question, max_tokens):
     return {level.level_id: level.branch for level in tree.levels if level.branch is not None}
 
 
-def _check_source(branch):
+def _check_outcome(branch):
+    """How a branch was picked. A label is shown only when the question picked it: it is then
+    written in the question, so it holds only words of CHECK_NAMES."""
     if branch is None:
         return "không chọn được"
-    return _CHECK_SOURCE_WORDS.get(branch.source, branch.source)
+    source = _CHECK_SOURCE_WORDS.get(branch.source, branch.source)
+    if branch.source == "question":
+        return f'{source} → "{normalize_name(branch.value)}"'
+    return source
 
 
 def _check_counts(counter):
@@ -106,59 +118,80 @@ def _check_counts(counter):
 
 def _check_lines(search, allowed, wanted, asked, max_tokens):
     report = _check_report(search, allowed, wanted)
-    asked_by_key = {normalize_name(name): name for name in asked}
-    tiles = Counter()
-    alone, place, single, together = {}, {}, {}, {}
-    for group in (_CHECK_NAMED, _CHECK_ALL):
-        alone[group], place[group] = Counter(), Counter()
-        single[group], together[group] = Counter(), Counter()
-    plain_named, pages = 0, set()
+    together_question = ", ".join(asked)
+    inside = {name: Counter() for name in asked}  # labels written inside the name -> tiles
+    sharing = {name: set() for name in asked}  # labels with a word of the name, not inside it
+    on_face = {name: Counter() for name in asked}
+    alone, place, single, together = Counter(), Counter(), Counter(), Counter()
+    tiles, plain_named, pages = 0, 0, set()
     for page_number, page in enumerate(report.pages, start=1):
         for tile in face.number_tiles(page):
-            words = face.tile_words(report, page, tile).shown
-            named = any(has_phrase(word, name) for word in words for name in asked)
+            words = face.tile_words(report, page, tile)
+            named = False
+            for name in asked:
+                for kind, texts in (
+                    ("hiện", words.shown),
+                    ("ẩn", words.hidden),
+                    ("chữ fx có thể hiện", words.possible),
+                ):
+                    if any(_check_inside(name, text) for text in texts):
+                        on_face[name][kind] += 1
+                        named = True
+                    elif any(
+                        len(_check_words(text)) >= 2 and _check_inside(text, name) for text in texts
+                    ):
+                        on_face[name][f"{kind}, một phần tên"] += 1
+                        named = True
             picks_any = False
             for field in (f for f in tile.fields if f.kind == "measure"):
                 base = _check_branches(report, page, tile, field.name, "", max_tokens)
                 picks_any = picks_any or bool(base)
-                both = _check_branches(report, page, tile, field.name, ", ".join(asked), max_tokens)
+                both = None
                 for level_id, branch in base.items():
-                    values = {normalize_name(v) for v in (branch.value, *branch.other_values)}
-                    can = [asked_by_key[key] for key in values if key in asked_by_key]
+                    labels = {normalize_name(v) for v in (branch.value, *branch.other_values)}
+                    can = []
+                    for name in asked:
+                        found = [label for label in labels if label and _check_inside(label, name)]
+                        inside[name].update(found)
+                        name_words = set(_check_words(name))
+                        sharing[name].update(
+                            label
+                            for label in labels
+                            if label not in found and name_words & set(label.split())
+                        )
+                        if found:
+                            can.append(name)
                     if not can:
                         continue
+                    tiles += 1
                     pages.add(page_number)
-                    groups = [_CHECK_ALL, _CHECK_NAMED] if named else [_CHECK_ALL]
-                    where = _check_place(report, page, tile, branch.column)
-                    singles = []
+                    if both is None:
+                        both = _check_branches(
+                            report, page, tile, field.name, together_question, max_tokens
+                        )
+                    alone[_check_outcome(branch)] += 1
+                    place[_check_place(report, page, tile, branch.column)] += 1
+                    together[_check_outcome(both.get(level_id))] += 1
                     for name in can:
                         one = _check_branches(report, page, tile, field.name, name, max_tokens)
-                        picked = one.get(level_id)
-                        source = _check_source(picked)
-                        if picked is not None and picked.source == "question":
-                            same = normalize_name(picked.value) == normalize_name(name)
-                            source += " (đúng tên)" if same else " (SAI tên)"
-                        singles.append(source)
-                    for group in groups:
-                        tiles[group] += 1
-                        alone[group][_check_source(branch)] += 1
-                        place[group][where] += 1
-                        together[group][_check_source(both.get(level_id))] += 1
-                        single[group].update(singles)
+                        single[f'"{name}" → {_check_outcome(one.get(level_id))}'] += 1
             plain_named += named and not picks_any
     lines = []
-    for group in (_CHECK_NAMED, _CHECK_ALL):
-        lines.append(f"[{group}] {tiles[group]} ô")
-        if not tiles[group]:
-            continue
-        lines.append(f"  câu không nêu tên, bot chọn theo: {_check_counts(alone[group])}")
-        lines.append(f"  slicer/lọc của cột chọn chỉ tiêu: {_check_counts(place[group])}")
-        lines.append(f"  câu nêu 1 tên, bot chọn theo: {_check_counts(single[group])}")
-        lines.append(
-            f"  câu nêu cả {len(asked)} tên, bot chọn theo: {_check_counts(together[group])}"
-        )
+    for name in asked:
+        found = ", ".join(f'"{label}" ({n} ô)' for label, n in inside[name].most_common())
+        lines.append(f'Tên "{name}":')
+        lines.append(f"  nhãn công thức nằm trong tên: {found or 'KHÔNG CÓ'}")
+        lines.append(f"  nhãn khác có chung chữ với tên (không in): {len(sharing[name])}")
+        lines.append(f"  ô có tên này trên mặt ô: {_check_counts(on_face[name])}")
+    lines.append(f"Ô có công thức chọn chỉ tiêu theo cột, nhãn khớp tên anh ghi: {tiles}")
+    if tiles:
+        lines.append(f"  câu không nêu tên, bot chọn theo: {_check_counts(alone)}")
+        lines.append(f"  slicer/lọc của cột chọn chỉ tiêu: {_check_counts(place)}")
+        lines.append("  câu nêu 1 tên, bot chọn theo:")
+        lines.extend(f"    {key}: {n}" for key, n in sorted(single.items()))
+        lines.append(f"  câu nêu cả {len(asked)} tên, bot chọn theo: {_check_counts(together)}")
     lines.append(f"Ô có tên anh ghi mà không chọn chỉ tiêu theo cột: {plain_named}")
-    lines.append(f"Số trang có các ô trên: {len(pages)}")
+    lines.append(f"Số trang có ô chọn chỉ tiêu khớp tên: {len(pages)}")
     return lines
 
 
