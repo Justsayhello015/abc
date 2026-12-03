@@ -1,84 +1,274 @@
-# Đếm khung chữ chưa gắn trên mọi báo cáo của DIVISIONS: nằm phía nào so với ô số gần nhất,
-# cách bao xa. Không gọi model, không ghi gì. Chỉ in số: chụp gửi được.
+# Kiểm tiêu đề ô: khung chữ chưa gắn có phải tên của một ô số không, và nằm ở đâu so với ô đó.
+# Cách biết khung là tên của ô: chữ trong khung khớp cái ô đó tự mang (tiêu đề, tên chỉ tiêu,
+# giá trị lọc cố định trên ô), không dựa vào vị trí. Rồi mới đo vị trí của các khung chắc chắn.
+# Chạy trên mọi báo cáo của DIVISIONS, không cần điền gì. Dán cuối agent_chat, sau ô có DIVISIONS.
+# Không gọi model, không ghi gì. Chỉ in số: chụp gửi được.
 import dataclasses
+import re
 from collections import Counter
 
 from chatbot.config import load_agent_config
 from chatbot.formula import face
 from chatbot.ingestion.powerbi import report_common as rc
 from chatbot.knowledge import AllowedDivisions, KnowledgeSearch
+from chatbot.textnorm import contains_phrase, has_letter, normalize_name
 
 _CHECK_BANDS = ((0.05, "≤5%"), (0.10, "5–10%"), (0.20, "10–20%"), (0.50, "20–50%"))
-_CHECK_SIDES = ("nằm trên ô", "nằm trái ô", "nằm phải ô", "nằm dưới ô")
+_CHECK_BAND_NAMES = tuple(name for _, name in _CHECK_BANDS) + ("xa hơn",)
+_CHECK_SIDES = ("trên ô", "trái ô", "phải ô", "dưới ô")
+_CHECK_BRACKETS = re.compile(r"\([^()]*\)")  # phần đơn vị trong ngoặc: "(Mn)"
+_CHECK_MAX_CHARS = 120  # chữ dài hơn: đoạn ghi chú, không phải tên
+_CHECK_MIN_PART = 3  # phần khớp ngắn hơn số ký tự này không tính (tránh "a", "ng")
+_CHECK_FACING = 0.5  # thẳng hàng: quá nửa khung nằm đối diện ô
+_CHECK_SLACK = 1.0  # sai số vị trí trong file
+_CHECK_SAME_LINE = 0.5  # các ô cùng hàng (cột): lệch nhau dưới nửa chiều cao (bề ngang) ô
 
 
 def _check_band(share):
     return next((name for top, name in _CHECK_BANDS if share <= top), "xa hơn")
 
 
-def _check_place(box, tiles):
-    """(side, band) of ``box`` against the nearest number tile; the band is the gap as a share
-    of the tile's height (above, below) or width (left, right)."""
-    best = None
-    for tile in tiles:
-        other = tile.layout
-        if other is None:
-            continue
-        gap_x = max(other.x - (box.x + box.width), box.x - (other.x + other.width), 0)
-        gap_y = max(other.y - (box.y + box.height), box.y - (other.y + other.height), 0)
-        size = (gap_x**2 + gap_y**2) ** 0.5
-        if best is None or size < best[0]:
-            best = (size, gap_x, gap_y, other)
-    if best is None:
-        return "trang không có ô số", None
-    _, gap_x, gap_y, other = best
+def _check_forms(text):
+    """Các dạng để so của một tên: đủ, và bỏ phần trong ngoặc."""
+    forms = set()
+    for variant in (text, _CHECK_BRACKETS.sub(" ", text)):
+        words = tuple(normalize_name(variant).split())
+        if words:
+            forms.add(words)
+    return forms
+
+
+def _check_values(condition):
+    """Giá trị một lọc cố định giữ lại (in, =), kể cả trong and/or; bỏ giá trị bị che."""
+    if condition is None or condition.masked:
+        return
+    for part in condition.parts:
+        yield from _check_values(part)
+    if condition.operator in ("in", "="):
+        yield from condition.values
+
+
+def _check_tile_names(tile):
+    """Những gì ô tự mang, không tính chữ đã gắn: tiêu đề, tên chỉ tiêu, giá trị lọc trên ô."""
+    names = [tile.title] if tile.title else []
+    for field in tile.fields:
+        if field.kind in ("measure", "aggregation"):
+            names.extend(name for name in (field.display_name, field.name) if name)
+    for text in tile.filters:
+        if text.place == "visual":
+            names.extend(_check_values(text.condition))
+    forms = set()
+    for name in names:
+        if has_letter(name):
+            forms |= _check_forms(name)
+    return forms
+
+
+def _check_level(frame_forms, tile_forms):
+    """2: trùng trọn tên; 1: tên này nằm trọn trong tên kia; 0: không khớp."""
+    if frame_forms & tile_forms:
+        return 2
+    for one in frame_forms:
+        for other in tile_forms:
+            short, long_ = (one, other) if len(one) < len(other) else (other, one)
+            if len(" ".join(short)) >= _CHECK_MIN_PART and contains_phrase(long_, short):
+                return 1
+    return 0
+
+
+def _check_gaps(box, tile):
+    gap_x = max(tile.x - (box.x + box.width), box.x - (tile.x + tile.width), 0)
+    gap_y = max(tile.y - (box.y + box.height), box.y - (tile.y + tile.height), 0)
+    return gap_x, gap_y
+
+
+def _check_side(box, tile):
+    """(phía, khoảng): khoảng tính theo % chiều cao ô (trên, dưới), % bề ngang ô (hai bên)."""
+    gap_x, gap_y = _check_gaps(box, tile)
     if gap_x == 0 and gap_y == 0:
         return "chồng lên ô", None
     if gap_x == 0:
-        side = "nằm trên ô" if box.y + box.height <= other.y else "nằm dưới ô"
-        return side, _check_band(gap_y / other.height if other.height else 1)
+        side = "trên ô" if box.y + box.height <= tile.y else "dưới ô"
+        return side, _check_band(gap_y / tile.height if tile.height else 1)
     if gap_y == 0:
-        side = "nằm trái ô" if box.x + box.width <= other.x else "nằm phải ô"
-        return side, _check_band(gap_x / other.width if other.width else 1)
+        side = "trái ô" if box.x + box.width <= tile.x else "phải ô"
+        return side, _check_band(gap_x / tile.width if tile.width else 1)
     return "chéo góc ô", None
 
 
-def _check_lines(search, allowed):
-    found, other, skipped = Counter(), Counter(), Counter()
-    reports = search.formula_reports(allowed)
-    for report in reports:
-        for page in report.pages:
-            tiles = face.number_tiles(page)
-            used_words = {word for v in page.visuals for word in v.labels}
-            used_measures = {m for v in page.visuals for m in v.label_measures}
-            for placed in page.face.words:
-                if placed.words_measure in used_measures or placed.words in used_words:
-                    continue
-                if placed.is_hidden:
-                    skipped["ẩn"] += 1
-                    continue
-                if not placed.words_measure and rc._short_line(placed.words) is None:
-                    skipped["chữ dài hoặc nhiều dòng"] += 1
-                    continue
-                if placed.layout is None:
-                    skipped["không có vị trí"] += 1
-                    continue
-                side, band = _check_place(placed.layout, tiles)
-                if band is None:
-                    other[side] += 1
-                else:
-                    found[(side, band)] += 1
-    total = sum(found.values()) + sum(other.values())
-    lines = [f"Báo cáo: {len(reports)} · khung chữ chưa gắn, hiện, một dòng ngắn: {total}"]
-    bands = [name for _, name in _CHECK_BANDS] + ["xa hơn"]
-    lines.append("Cách ô (theo % chiều cao ô nếu ở trên/dưới, % bề ngang ô nếu ở bên):")
+def _check_facing(box, tile, side):
+    """Khung thẳng hàng với ô: quá nửa khung nằm đối diện ô."""
+    if side in ("trên ô", "dưới ô"):
+        shared = min(box.x + box.width, tile.x + tile.width) - max(box.x, tile.x)
+        return box.width > 0 and shared / box.width > _CHECK_FACING
+    shared = min(box.y + box.height, tile.y + tile.height) - max(box.y, tile.y)
+    return box.height > 0 and shared / box.height > _CHECK_FACING
+
+
+def _check_on_tile_reason(box, tile, short):
+    """Vì sao khung chồng lên ô mà bot không gắn, theo luật gắn hiện nay."""
+    if not short:
+        return "chữ dài hoặc nhiều dòng"
+    if box.height > tile.height:
+        return "khung cao hơn ô"
+    if box.y + box.height / 2 > tile.y + tile.height:
+        return "phần lớn nằm dưới mép ô"
+    return "khác"
+
+
+def _check_group(box, layouts):
+    """Khung khớp nhiều ô: tên một hàng, một cột hay một cụm ô."""
+    top = min(t.y for t in layouts)
+    left = min(t.x for t in layouts)
+    same_row = max(t.y for t in layouts) - top <= min(t.height for t in layouts) * _CHECK_SAME_LINE
+    same_col = max(t.x for t in layouts) - left <= min(t.width for t in layouts) * _CHECK_SAME_LINE
+    is_left = box.x + box.width <= left + _CHECK_SLACK
+    is_above = box.y + box.height <= top + _CHECK_SLACK
+    if same_row and is_left:
+        return "bên trái một hàng ô (tên hàng)"
+    if same_col and is_above:
+        return "trên một cột ô (tên cột)"
+    if is_above:
+        return "trên một cụm ô (tên cụm)"
+    return "khác"
+
+
+def _check_nearest(box, layouts):
+    return min(layouts, key=lambda tile: sum(gap * gap for gap in _check_gaps(box, tile)))
+
+
+class _CheckCounts:
+    def __init__(self):
+        self.reports = 0
+        self.tiles = 0
+        self.field_only = 0
+        self.field_only_found = 0
+        self.attached = Counter()  # khung đã gắn: chữ khớp ô được gắn ở mức nào
+        self.kinds = Counter()  # khung chưa gắn, theo loại
+        self.one = Counter()  # khớp đúng một ô: (phía, khoảng)
+        self.one_levels = Counter()
+        self.one_short = Counter()
+        self.one_nearest = 0
+        self.one_facing = Counter()  # (phía, thẳng hàng hay không)
+        self.on_tile = Counter()  # khớp một ô, chồng lên ô: lý do không gắn
+        self.many = Counter()  # khớp nhiều ô: dạng
+        self.none = Counter()  # không khớp ô nào: (phía, khoảng) so với ô gần nhất
+
+
+def _check_page(page, counts):
+    tiles = [tile for tile in face.number_tiles(page) if tile.layout is not None]
+    counts.tiles += len(tiles)
+    names = {tile.visual_id: _check_tile_names(tile) for tile in tiles}
+    frame_texts = {placed.words for placed in page.face.words if placed.words}
+    for tile in tiles:
+        for label in tile.labels:
+            if label in frame_texts:
+                level = _check_level(_check_forms(label), names[tile.visual_id])
+                counts.attached[("không khớp", "khớp một phần", "khớp trọn")[level]] += 1
+    used_words = {word for visual in page.visuals for word in visual.labels}
+    used_measures = {m for visual in page.visuals for m in visual.label_measures}
+    field_only = {
+        tile.visual_id
+        for tile in tiles
+        if not (tile.labels or tile.title or tile.title_measure or tile.label_measures)
+    }
+    counts.field_only += len(field_only)
+    found_field_only = set()
+    for placed in page.face.words:
+        if placed.words_measure in used_measures or (placed.words and placed.words in used_words):
+            continue
+        if placed.is_hidden:
+            counts.kinds["ẩn (không tính)"] += 1
+            continue
+        if not placed.words:
+            counts.kinds["khung công thức fx (không có chữ để so)"] += 1
+            continue
+        text = " ".join(placed.words.split())
+        if len(text) > _CHECK_MAX_CHARS:
+            counts.kinds["đoạn ghi chú dài (không tính)"] += 1
+            continue
+        if placed.layout is None:
+            counts.kinds["không có vị trí (không tính)"] += 1
+            continue
+        if not tiles:
+            counts.kinds["trang không có ô số (không tính)"] += 1
+            continue
+        short = rc._short_line(placed.words) is not None
+        counts.kinds["một dòng ngắn" if short else "dài hoặc nhiều dòng"] += 1
+        box = placed.layout
+        forms = _check_forms(text)
+        levels = {tile.visual_id: _check_level(forms, names[tile.visual_id]) for tile in tiles}
+        best = max(levels.values())
+        matched = [tile for tile in tiles if best and levels[tile.visual_id] == best]
+        if not matched:
+            side, band = _check_side(box, _check_nearest(box, [t.layout for t in tiles]))
+            counts.none[(side, band)] += 1
+            continue
+        if len(matched) > 1:
+            counts.many[_check_group(box, [tile.layout for tile in matched])] += 1
+            continue
+        tile = matched[0]
+        side, band = _check_side(box, tile.layout)
+        counts.one[(side, band)] += 1
+        counts.one_levels["khớp trọn" if best == 2 else "khớp một phần"] += 1
+        counts.one_short["một dòng ngắn" if short else "dài hoặc nhiều dòng"] += 1
+        if _check_nearest(box, [t.layout for t in tiles]) is tile.layout:
+            counts.one_nearest += 1
+        if side in _CHECK_SIDES:
+            facing = _check_facing(box, tile.layout, side)
+            counts.one_facing[(side, "thẳng hàng" if facing else "lệch")] += 1
+        if side == "chồng lên ô":
+            counts.on_tile[_check_on_tile_reason(box, tile.layout, short)] += 1
+        if tile.visual_id in field_only:
+            found_field_only.add(tile.visual_id)
+    counts.field_only_found += len(found_field_only)
+
+
+def _check_join(counter, keys=None):
+    keys = keys if keys is not None else sorted(counter, key=lambda key: -counter[key])
+    return " · ".join(f"{key} {counter[key]}" for key in keys) or "không có"
+
+
+def _check_table(lines, counter):
     for side in _CHECK_SIDES:
-        counts = " · ".join(f"{band} {found[(side, band)]}" for band in bands)
-        lines.append(f"  {side}: {counts}")
-    for side, count in sorted(other.items()):
-        lines.append(f"  {side}: {count}")
-    skipped_text = " · ".join(f"{key} {count}" for key, count in sorted(skipped.items()))
-    lines.append(f"Không tính: {skipped_text or 'không có'}")
+        bands = " · ".join(f"{band} {counter[(side, band)]}" for band in _CHECK_BAND_NAMES)
+        lines.append(f"    {side}: {bands}")
+    for side in ("chồng lên ô", "chéo góc ô"):
+        lines.append(f"    {side}: {counter[(side, None)]}")
+
+
+def _check_title_lines(reports):
+    counts = _CheckCounts()
+    for report in reports:
+        counts.reports += 1
+        for page in report.pages:
+            _check_page(page, counts)
+    one_total = sum(counts.one.values())
+    lines = [
+        f"Báo cáo: {counts.reports} · ô số có vị trí: {counts.tiles}",
+        f"A. Khung đã gắn, chữ so với ô được gắn: {_check_join(counts.attached)}",
+        f"B. Khung chưa gắn, đang hiện: {_check_join(counts.kinds)}",
+        f"C. Chưa gắn, chữ khớp đúng 1 ô (tên chắc của ô đó): {one_total}"
+        f" · {_check_join(counts.one_levels)} · {_check_join(counts.one_short)}",
+        "  Nằm so với ô khớp (% chiều cao ô nếu trên/dưới, % bề ngang ô nếu ở bên):",
+    ]
+    _check_table(lines, counts.one)
+    lines.append(f"  Ô khớp cũng là ô gần khung nhất: {counts.one_nearest}/{one_total}")
+    facing = " · ".join(
+        f"{side} {counts.one_facing[(side, 'thẳng hàng')]}/"
+        f"{counts.one_facing[(side, 'thẳng hàng')] + counts.one_facing[(side, 'lệch')]}"
+        for side in _CHECK_SIDES
+    )
+    lines.append(f"  Thẳng hàng với ô (quá nửa khung đối diện ô): {facing}")
+    lines.append(f"  Chồng lên ô mà chưa gắn, vì: {_check_join(counts.on_tile)}")
+    lines.append(f"D. Chưa gắn, chữ khớp nhiều ô: {_check_join(counts.many)}")
+    lines.append(f"E. Chưa gắn, không khớp ô nào: {sum(counts.none.values())}")
+    lines.append("  Nằm so với ô gần nhất:")
+    _check_table(lines, counts.none)
+    lines.append(
+        f"F. Ô số chỉ có tên trường (không chữ, không tiêu đề): {counts.field_only}"
+        f" · trong đó có khung chưa gắn khớp đúng ô: {counts.field_only_found}"
+    )
     return lines
 
 
@@ -86,4 +276,8 @@ _check_config = load_agent_config()
 _check_search = KnowledgeSearch.from_config(
     dataclasses.replace(_check_config.retrieval, refresh_seconds=0)
 )
-print("\n".join(_check_lines(_check_search, AllowedDivisions.parse(DIVISIONS))))
+print(
+    "\n".join(
+        _check_title_lines(_check_search.formula_reports(AllowedDivisions.parse(DIVISIONS)))
+    )
+)
