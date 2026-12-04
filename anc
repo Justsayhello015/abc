@@ -1,25 +1,32 @@
-# Kiểm chỗ code chưa tự viết được SQL: mỗi chỉ tiêu trên ô số, dựng cây như khi người dùng hỏi
-# ô đó, rồi cho code viết SQL. Đếm ai viết (code / model), lý do code dừng (lọc, quan hệ, hàm,
-# nguồn...), và các kiểu lọc trên ô (kiểu nào code viết được, kiểu nào chưa).
-# Code dừng ở lý do đầu tiên gặp: sửa xong lý do đó, ô có thể lộ lý do sau.
-# Chạy trên mọi báo cáo của DIVISIONS, không cần điền gì. Dán cuối agent_chat, sau ô có DIVISIONS.
+# Kiểm chỗ vướng tiếp theo khi code viết SQL. Chạy trên mọi báo cáo của DIVISIONS, không cần điền
+# gì. Dán cuối agent_chat, sau ô có DIVISIONS (như check_sql_gaps.py). Chạy vài phút.
+# In 5 dòng H1–H5:
+#   H1 lọc trong CALCULATE code chưa đọc: dạng nào (cột so với gì);
+#   H2 hàm DAX lạ (không có trong danh sách hàm của Microsoft): loại tên, theo báo cáo;
+#   H3 lọc trên ô "kiểu khác" của G5: chỗ (slicer, drillthrough…) và trạng thái (chưa chọn…);
+#   H4 quan hệ code chưa viết nằm giữa các bảng ô đọc (dự báo: code chưa tới bước này);
+#   H5 hai loại bảng gõ tay chặn nhiều ô: lý do dừng, ô dùng bảng thế nào.
 # Không gọi model, không ghi gì. Chỉ in số, tên hàm DAX của Microsoft và từ cố định: chụp gửi được.
 import dataclasses
 import re
 from collections import Counter
 
 from chatbot.config import load_agent_config
+from chatbot.formula import dax_expr as dx
 from chatbot.formula import face
 from chatbot.formula import locate as loc
-from chatbot.formula.code_sql import CHECK_FAILED, code_sql
-from chatbot.formula.dax_expr import DAX_FUNCTION_NAMES
 from chatbot.formula.tree import build_tree
+from chatbot.ingestion.powerbi.dax import DaxError, tokenize
 from chatbot.ingestion.powerbi.report_common import EMPTY_VALUE, OTHER_CONDITION
 from chatbot.knowledge import AllowedDivisions, KnowledgeSearch
 
-_GAP_TOP = 12  # số hàm DAX in ra nhiều nhất
-_GAP_SKIPPED_PLACES = ("power_query", "native_sql", "formula")  # lọc code không đọc ở bước này
-_GAP_PLACES = {
+_NW_TOP = 12  # mỗi dòng in nhiều nhất ngần này mục
+_NW_SKIPPED_PLACES = ("power_query", "native_sql", "formula")  # lọc code không đọc ở bước này
+_NW_TOTALS = ("TOTALYTD", "CLOSINGBALANCEMONTH")
+_NW_TYPED_STOPS = ("inline_rls", "inline_unreadable")
+# hàm của Microsoft mà danh sách của code chưa có (in được tên vì là tên của Microsoft)
+_NW_NEW_MICROSOFT = frozenset({"NAMEOF", "TABLEOF", "EXTERNALMEASURE"})
+_NW_PLACES = {
     "report": "báo cáo",
     "page": "trang",
     "visual": "ô",
@@ -27,112 +34,292 @@ _GAP_PLACES = {
     "drillthrough": "drillthrough",
     "bookmark": "bookmark",
 }
-# Lý do cố định trong code (không chứa tên): in nguyên văn
-_GAP_FIXED = {
-    CHECK_FAILED.rstrip("."),
-    "Công thức DAX chưa đọc được",
-    "Điều kiện so hai cột chưa viết được",
-    "Phép == chưa viết được",
-    "Lọc trong CALCULATE chưa viết được",
-    "Phép IN trong biểu thức chưa viết được",
-    "Biến bảng dùng trong ngữ cảnh khác chưa viết được",
-    "Dạng DAX này code chưa viết được",
-    "Tên cột có dấu ` chưa viết được",
-}
-# Lý do có tên bảng, cột, chỉ tiêu: chỉ in nhóm, bỏ tên
-_GAP_NAMED = (
-    (re.compile(r"^Quan hệ .+ chưa viết được$"), "Quan hệ hai chiều / nhiều–nhiều / một–một"),
-    (re.compile(r"không có trong mô hình$"), "Tên không có trong mô hình"),
-    (re.compile(r"^Bảng .+ chưa có SQL$"), "Bảng chưa có SQL (nguồn chưa bóc)"),
-    (re.compile(r"^Bảng .+ chưa có cột để đọc$"), "Bảng chưa có cột để đọc"),
-    (re.compile(r"^Bảng .+ không nối được tới .+$"), "Bảng không nối được tới bảng chính"),
-    (re.compile(r"^Cột chia .+ chưa viết được$"), "Cột chia hàng/cột"),
-    (re.compile(r"^Cột tính .+$"), "Cột tính"),
-    (re.compile(r"^Cột .+ chưa có tên SQL$"), "Cột chưa có tên SQL"),
-    (re.compile(r"^Chỉ tiêu .+ gọi lại chính nó$"), "Chỉ tiêu gọi lại chính nó"),
-)
-_GAP_FILTER_NOTE = re.compile(r"^Lọc (?:từ )?(?P<place>.+?) chưa viết được$")
-_GAP_FUNCTION_NOTE = re.compile(r"^Code chưa viết được (?P<function>\S+)$")
-_GAP_TOP_N = re.compile(r" (?:top|bottom) \d+ theo ")
-_GAP_TEXT_MATCH = re.compile(r" (?:không )?(?:chứa|bắt đầu bằng|kết thúc bằng) ")
-_GAP_CODE_KINDS = ("thuộc / không thuộc / =", "so sánh một giá trị")
+_NW_OPERATORS = ("in", "=", "not_in", ">", ">=", "<", "<=")
 
 
-def _gap_function(name):
-    return name if name in DAX_FUNCTION_NAMES else "hàm khác"
+# ---------------------------------------------------------------- H1: lọc trong CALCULATE
 
 
-def _gap_reason(note):
-    """Nhóm của một lý do, không mang tên nào của báo cáo."""
-    text = note.strip().rstrip(".")
-    if text in _GAP_FIXED:
-        return text
-    found = _GAP_FUNCTION_NOTE.match(text)
-    if found:
-        return "Hàm DAX chưa có luật"
-    found = _GAP_FILTER_NOTE.match(text)
-    if found:
-        place = found["place"]
-        known = set(_GAP_PLACES.values()) | set(_GAP_PLACES)
-        return f"Lọc ở {_GAP_PLACES.get(place, place) if place in known else 'chỗ khác'}"
-    for pattern, label in _GAP_NAMED:
-        if pattern.search(text):
-            return label
-    return "Lý do khác"
+def _nw_side(reader, syntax, scope):
+    """Một vế của điều kiện, bằng từ cố định (không mang tên nào của báo cáo)."""
+    if reader._literal(syntax) is not None:
+        return "giá trị cố định"
+    if isinstance(syntax, dx._Ref):
+        try:
+            node = reader._ref(syntax.table, syntax.name, scope)
+        except dx.CodeSqlUnsupported:
+            return "tên không rõ"
+        return "cột" if isinstance(node, dx.Col) else "chỉ tiêu"
+    if isinstance(syntax, dx._Name):
+        return "biến" if syntax.name.casefold() in scope.variables else "tên bảng"
+    if isinstance(syntax, dx._Table):
+        return "tên bảng"
+    if isinstance(syntax, dx._Call):
+        known = syntax.function in dx.DAX_FUNCTION_NAMES
+        return f"hàm {syntax.function if known else 'khác'}"
+    if isinstance(syntax, dx._Bin):
+        if syntax.op in ("+", "-", "*", "/", "^"):
+            return "phép tính"
+        return "nối chữ" if syntax.op == "&" else "điều kiện"
+    if isinstance(syntax, dx._Neg):
+        return "phép tính"
+    if isinstance(syntax, dx._List):
+        return "danh sách có biểu thức"
+    if isinstance(syntax, dx._Let):
+        return "VAR … RETURN"
+    return "dạng khác"
 
 
-def _gap_filter_kind(item):
-    """Kiểu một lọc của ô. Hai kiểu đầu là kiểu code tự viết SQL được."""
+def _nw_shape(reader, syntax, scope):
+    if isinstance(syntax, dx._Bin) and (syntax.op in dx._COMPARISONS or syntax.op == "IN"):
+        op = syntax.op
+        left = _nw_side(reader, syntax.left, scope)
+        right = _nw_side(reader, syntax.right, scope)
+        if right == "cột" and left != "cột" and op in dx._FLIPPED:
+            left, right, op = right, left, dx._FLIPPED[op]  # cột viết trước cho dễ đọc
+        return f"{left} {op} {right}"
+    return f"{_nw_side(reader, syntax, scope)} đứng một mình"
+
+
+def _nw_bad(reader, syntax, scope):
+    """Dạng của phần lọc code dừng với "Lọc trong CALCULATE chưa viết được"; None nếu không."""
+    try:
+        reader.args(syntax, scope)
+        return None
+    except dx.CodeSqlUnsupported as error:
+        if error.note != dx._FILTER_ARGUMENT:
+            return None  # lý do khác (hàm, OR…): G2, G3 đã đếm
+    except Exception:  # noqa: BLE001 - ô kiểm: dạng code đọc lỗi được đếm riêng, không dừng lượt đo
+        return "code đọc lỗi"
+    match syntax:
+        case dx._Bin("&&", left, right) | dx._Call("AND", (left, right)):
+            return _nw_bad(reader, left, scope) or _nw_bad(reader, right, scope)
+        case dx._Call("KEEPFILTERS", (inner,)):
+            return _nw_bad(reader, inner, scope)
+    return _nw_shape(reader, syntax, scope)
+
+
+def _nw_children(syntax):
+    if isinstance(syntax, dx._Bin):
+        return (syntax.left, syntax.right)
+    if isinstance(syntax, (dx._Neg, dx._Not)):
+        return (syntax.of,)
+    if isinstance(syntax, dx._List):
+        return syntax.items
+    return ()
+
+
+def _nw_walk(reader, syntax, scope, found):
+    if isinstance(syntax, dx._Let):
+        for name, expression in syntax.bindings:
+            _nw_walk(reader, expression, scope, found)
+            holds_args = (
+                isinstance(expression, dx._Call) and expression.function in dx._TABLE_ARG_STARTS
+            )
+            var = dx._ArgVar(scope.depth, ()) if holds_args else dx._ValueVar()
+            scope = scope.binding(name, var)
+        _nw_walk(reader, syntax.body, scope, found)
+        return
+    if isinstance(syntax, dx._Call):
+        # như code: CALCULATE đọc lọc từ đối số 2, TOTALYTD / CLOSINGBALANCEMONTH ở đối số 3
+        filters = ()
+        if syntax.function == "CALCULATE":
+            filters = syntax.args[1:]
+        elif syntax.function in _NW_TOTALS and len(syntax.args) == 3:
+            filters = () if reader._literal(syntax.args[2]) is not None else syntax.args[2:]
+        for arg in filters:
+            shape = _nw_bad(reader, arg, scope)
+            if shape is not None:
+                found.add(shape)
+        for arg in syntax.args:
+            _nw_walk(reader, arg, scope, found)
+        return
+    for child in _nw_children(syntax):
+        _nw_walk(reader, child, scope, found)
+
+
+def _nw_calc_shapes(report, names):
+    """Mỗi chỉ tiêu (tên trong mô hình) -> các dạng lọc CALCULATE code chưa đọc trong DAX của nó."""
+    reader = dx._Reader(names)
+    shapes = {}
+    for name, measure in report.measures.items():
+        if measure.dax is None:
+            continue
+        try:
+            syntax = dx._Parser(tokenize(measure.dax)).formula()
+        except (DaxError, dx._SyntaxError):
+            continue  # công thức không tách được: G2 đã đếm
+        found = set()
+        _nw_walk(reader, syntax, dx._Scope(), found)
+        if found:
+            shapes[name] = found
+    return shapes
+
+
+# ---------------------------------------------------------------- H2: hàm lạ
+
+
+def _nw_strange_kind(name, names):
+    upper = name.upper()
+    if upper in _NW_NEW_MICROSOFT or upper.startswith("INFO."):
+        return f"hàm Microsoft mới {upper}"
+    if "." in name:
+        return "tên có dấu chấm"
+    if names.table(name) is not None:
+        return "trùng tên bảng"
+    if names.measure(name) is not None:
+        return "trùng tên chỉ tiêu"
+    return "tên khác"
+
+
+def _nw_strange(report, names):
+    """Mỗi chỉ tiêu -> các (loại tên, kiểu chữ, khóa riêng của tên) của hàm lạ nó gọi."""
+    found = {}
+    for name, measure in report.measures.items():
+        if measure.dax is None:
+            continue
+        try:
+            tokens = tokenize(measure.dax)
+        except DaxError:
+            continue
+        calls = set()
+        for token, following in zip(tokens, tokens[1:]):
+            if token.kind != "name" or following != dx._OPEN:
+                continue
+            upper = token.name.upper()
+            if upper in dx._NOT_CALLS or upper in dx.DAX_FUNCTION_NAMES:
+                continue
+            case = "viết hoa hết" if token.name == upper else "có chữ thường"
+            calls.add((_nw_strange_kind(token.name, names), case, upper))
+        if calls:
+            found[name] = calls
+    return found
+
+
+# ---------------------------------------------------------------- H3: lọc "kiểu khác"
+
+
+_NW_TOP_N = re.compile(r" (?:top|bottom) \d+ theo ")
+_NW_TEXT_MATCH = re.compile(r" (?:không )?(?:chứa|bắt đầu bằng|kết thúc bằng) ")
+
+
+def _nw_is_other_kind(item):
+    """Đúng các bước của _gap_filter_kind trong check_sql_gaps.py, ra "kiểu khác"."""
     has_column = item.table is not None and item.column is not None
-    if item.masked:
-        return "giá trị đã ẩn (mã, tên khách hàng)"
-    if EMPTY_VALUE in item.values:
-        # code đang viết thành cột = '(trống)': ra số sai mà không báo (đếm riêng để biết bao nhiêu)
-        return "có giá trị trống (code viết sai)"
+    if item.masked or EMPTY_VALUE in item.values:
+        return False
     if item.readable and has_column and item.values:
         if item.operator in ("in", "=", "not_in"):
-            return _GAP_CODE_KINDS[0]
+            return False
         if item.operator in (">", ">=", "<", "<=") and len(item.values) == 1:
-            return _GAP_CODE_KINDS[1]
+            return False
     text = item.text
-    if OTHER_CONDITION in text:
-        return "chưa diễn giải được"
-    if " hoặc " in text:
-        return "nhiều điều kiện nối bằng hoặc"
-    if "gần nhất" in text:
-        return "ngày/giờ tương đối"
-    if _GAP_TOP_N.search(text):
-        return "top/bottom N"
+    if OTHER_CONDITION in text or " hoặc " in text or "gần nhất" in text:
+        return False
+    if _NW_TOP_N.search(text):
+        return False
     if text.startswith("(") and "thuộc" in text:
-        return "lọc nhiều cột cùng lúc"
+        return False
     if " từ " in text and " đến " in text:
-        return "khoảng từ… đến…"
-    if "(trống)" in text or "không trống" in text:
-        return "trống / không trống"
-    if _GAP_TEXT_MATCH.search(text):
-        return "chứa / bắt đầu / kết thúc bằng"
-    if item.table is None and item.column is not None:
-        return "lọc theo giá trị chỉ tiêu"
-    return "kiểu khác"
+        return False
+    if "(trống)" in text or "không trống" in text or _NW_TEXT_MATCH.search(text):
+        return False
+    return not (item.table is None and item.column is not None)
+
+
+def _nw_other_label(item):
+    place = _NW_PLACES.get(item.place, "chỗ khác")
+    if not item.readable:
+        state = "không đọc được"
+    elif item.table is None or item.column is None:
+        state = "không có cột"
+    elif not item.values:
+        state = "chưa chọn gì"
+    else:
+        op = item.operator if item.operator in _NW_OPERATORS else "khác"
+        state = f"có giá trị, phép {op}"
+    saved = " · theo trạng thái lưu" if item.default else ""
+    return f"{place} · {state}{saved}"
+
+
+# ---------------------------------------------------------------- H4: quan hệ
+
+
+def _nw_relation_kind(rel):
+    cards = f"{rel.from_cardinality}_{rel.to_cardinality}"
+    label = {
+        "many_one": "nhiều–một",
+        "one_one": "một–một",
+        "many_many": "nhiều–nhiều",
+        "one_many": "một–nhiều",
+    }.get(cards, "khác")
+    return f"{label}, hai chiều" if rel.cross_filter == "both" else label
+
+
+def _nw_hard_relations(report):
+    """Quan hệ đang bật code chưa viết (như code_sql._Writer.other_rels)."""
+    return [
+        rel
+        for rel in report.relationships
+        if rel.is_active
+        and (
+            rel.cross_filter == "both"
+            or (rel.from_cardinality, rel.to_cardinality) != ("many", "one")
+        )
+    ]
+
+
+# ---------------------------------------------------------------- H5: bảng gõ tay
+
+
+def _nw_table_of(reference):
+    """Bảng của "T[C]" hay "'T T'[C]", chữ thường."""
+    return reference.split("[", 1)[0].strip().strip("'").casefold()
+
+
+def _nw_typed_uses(tree, table):
+    table = table.casefold()
+    uses = set()
+    for level_at, level in enumerate(tree.levels):
+        for item in level.filters:
+            if (item.table or "").casefold() != table:
+                continue
+            if item.place == "formula":
+                uses.add("lọc trong công thức")
+            elif level_at == 0 and item.place not in _NW_SKIPPED_PLACES:
+                uses.add("lọc trên ô/trang/slicer")
+    if any(_nw_table_of(group) == table for group in tree.groups_by):
+        uses.add("chia theo cột của bảng")
+    if any(column.table.casefold() == table for column in tree.columns):
+        uses.add("đọc cột của bảng")
+    if any(table in (join.from_table.casefold(), join.to_table.casefold()) for join in tree.joins):
+        uses.add("nằm trên đường nối")
+    return uses or {"bảng khác cần nó"}
+
+
+# ---------------------------------------------------------------- đếm và in
 
 
 @dataclasses.dataclass
-class _GapCounts:
+class _NwCounts:
     numbers: int = 0
     tree_errors: int = 0
-    code: int = 0
-    model: int = 0
-    code_errors: int = 0
-    reasons: Counter = dataclasses.field(default_factory=Counter)
-    functions: Counter = dataclasses.field(default_factory=Counter)
-    filter_uses: Counter = dataclasses.field(default_factory=Counter)
-    filter_numbers: Counter = dataclasses.field(default_factory=Counter)
-    only_filter: int = 0
-    only_filter_kinds: Counter = dataclasses.field(default_factory=Counter)
+    calc_own: Counter = dataclasses.field(default_factory=Counter)
+    calc_tiles: Counter = dataclasses.field(default_factory=Counter)
+    calc_any: int = 0
+    strange_reports: list = dataclasses.field(default_factory=list)
+    other_uses: Counter = dataclasses.field(default_factory=Counter)
+    other_numbers: Counter = dataclasses.field(default_factory=Counter)
+    rel_numbers: Counter = dataclasses.field(default_factory=Counter)
+    rel_seen: set = dataclasses.field(default_factory=set)
+    typed_tables: Counter = dataclasses.field(default_factory=Counter)
+    typed_numbers: Counter = dataclasses.field(default_factory=Counter)
+    typed_uses: Counter = dataclasses.field(default_factory=Counter)
+    typed_columns: dict = dataclasses.field(default_factory=dict)
 
 
-def _gap_measures(report, tile):
-    """Các chỉ tiêu của ô, như bản đo ô 6 lấy: chỉ tiêu kéo vào, và cột kéo vào có hàm gộp."""
+def _nw_measures(report, tile):
+    """Các chỉ tiêu của ô, như check_sql_gaps.py lấy."""
     for field in tile.fields:
         if field.kind == "measure":
             yield field.name
@@ -142,93 +329,151 @@ def _gap_measures(report, tile):
                 yield implicit
 
 
-def _gap_add(counts, report, page, tile, max_tokens):
-    for measure_name in _gap_measures(report, tile):
-        counts.numbers += 1
-        target = loc.FormulaTarget(
-            report_id=report.report_id,
-            measure_name=measure_name,
-            calc_item=None,
-            page_id=page.page_id,
-            visual_id=tile.visual_id,
-            chart_choices=(),
-            found_by="image",
-            image_text=None,
-        )
-        try:
-            tree = build_tree(report, target, question="", image_text=None, max_tokens=max_tokens)
-        except ValueError:
-            counts.tree_errors += 1
+def _nw_chain(report, names, start):
+    """Tên trong mô hình của chỉ tiêu ``start`` và mọi chỉ tiêu nó gọi."""
+    seen = set()
+    wanted = [start]
+    while wanted:
+        found = names.measure(wanted.pop())
+        if found is None or found in seen:
             continue
-        filters = [
-            item
-            for item in (tree.levels[0].filters if tree.levels else ())
-            if item.place not in _GAP_SKIPPED_PLACES
-        ]
-        kinds = [_gap_filter_kind(item) for item in filters]
-        counts.filter_uses.update(kinds)
-        counts.filter_numbers.update(set(kinds))
-        try:
-            coded = code_sql(report, tree)
-        except Exception:  # noqa: BLE001 - ô kiểm: lỗi code được đếm, không dừng cả lượt đo
-            counts.code_errors += 1
-            continue
-        if coded.status == "code":
-            counts.code += 1
-            continue
-        counts.model += 1
-        reasons = {_gap_reason(note) for note in coded.notes}
-        counts.reasons.update(reasons)
-        counts.functions.update({_gap_function(name) for name in coded.unknown_functions})
-        if reasons and all(reason.startswith("Lọc ở") for reason in reasons):
-            counts.only_filter += 1
-            counts.only_filter_kinds.update(
-                {kind for kind in kinds if kind not in _GAP_CODE_KINDS}
-            )
+        seen.add(found)
+        wanted.extend(report.measures[found].depends_on)
+    return seen
 
 
-def _gap_join(counter, limit=None):
+def _nw_add_report(counts, report, at, max_tokens):
+    names = dx.DaxNames.of(report)
+    shapes = _nw_calc_shapes(report, names)
+    strange = _nw_strange(report, names)
+    for found in shapes.values():
+        counts.calc_own.update(found)
+    hard = _nw_hard_relations(report)
+    for entry in report.table_sql.values():
+        if entry.stop in _NW_TYPED_STOPS:
+            counts.typed_tables[f"{entry.stop}:{entry.stop_detail or 'không ghi'}"] += 1
+    tile_numbers = 0
+    strange_tiles = Counter()
+    for page in report.pages:
+        for tile in face.number_tiles(page):
+            if tile.layout is None:
+                continue
+            for measure_name in _nw_measures(report, tile):
+                counts.numbers += 1
+                tile_numbers += 1
+                chain = _nw_chain(report, names, measure_name)
+                calc = set().union(*(shapes.get(name, set()) for name in chain))
+                counts.calc_tiles.update(calc)
+                counts.calc_any += bool(calc)
+                strange_tiles.update(
+                    {kind for name in chain for kind, _, _ in strange.get(name, set())}
+                )
+                target = loc.FormulaTarget(
+                    report_id=report.report_id,
+                    measure_name=measure_name,
+                    calc_item=None,
+                    page_id=page.page_id,
+                    visual_id=tile.visual_id,
+                    chart_choices=(),
+                    found_by="image",
+                    image_text=None,
+                )
+                try:
+                    tree = build_tree(
+                        report, target, question="", image_text=None, max_tokens=max_tokens
+                    )
+                except ValueError:
+                    counts.tree_errors += 1
+                    continue
+                _nw_add_tree(counts, report, tree, hard)
+    calls = {call for found in strange.values() for call in found}
+    kinds = Counter(kind for kind, _, _ in calls)
+    cases = Counter(f"{kind}, {case}" for kind, case, _ in calls)
+    own = Counter(kind for found in strange.values() for kind in {k for k, _, _ in found})
+    parts = [
+        f"{kind}: {kinds[kind]} tên · {own[kind]} chỉ tiêu gọi thẳng"
+        f" · {strange_tiles[kind]} chỉ tiêu trên ô bị ảnh hưởng"
+        for kind in sorted(kinds, key=lambda k: -strange_tiles[k])
+    ]
+    if cases:
+        parts.append("kiểu chữ: " + " · ".join(f"{k} {v}" for k, v in cases.most_common()))
+    counts.strange_reports.append(
+        f"#{at} ({tile_numbers} chỉ tiêu trên ô): " + ("; ".join(parts) if parts else "không có")
+    )
+
+
+def _nw_add_tree(counts, report, tree, hard):
+    filters = [
+        item
+        for item in (tree.levels[0].filters if tree.levels else ())
+        if item.place not in _NW_SKIPPED_PLACES and _nw_is_other_kind(item)
+    ]
+    labels = [_nw_other_label(item) for item in filters]
+    counts.other_uses.update(labels)
+    counts.other_numbers.update(set(labels))
+    tables = {source.pbi_table.casefold() for source in tree.sources}
+    kinds = set()
+    for rel in hard:
+        if rel.from_table.casefold() in tables and rel.to_table.casefold() in tables:
+            kind = _nw_relation_kind(rel)
+            kinds.add(kind)
+            counts.rel_seen.add((report.report_id, rel.from_table, rel.to_table, kind))
+    counts.rel_numbers.update(kinds)
+    stops = set()
+    uses = set()
+    for supply in tree.supply:
+        if supply.stop not in _NW_TYPED_STOPS:
+            continue
+        stops.add(supply.stop)
+        uses.update(f"{supply.stop}: {use}" for use in _nw_typed_uses(tree, supply.table))
+        key = (report.report_id, supply.table.casefold())
+        counts.typed_columns.setdefault(key, set()).update(name for name, _ in supply.columns)
+    counts.typed_numbers.update(stops)
+    counts.typed_uses.update(uses)
+
+
+def _nw_join(counter, limit=_NW_TOP):
     items = counter.most_common(limit)
     return " · ".join(f"{name} {count}" for name, count in items) if items else "không có"
 
 
-def _gap_lines(reports, max_tokens):
-    counts = _GapCounts()
-    for report in reports:
-        for page in report.pages:
-            for tile in face.number_tiles(page):
-                if tile.layout is not None:
-                    _gap_add(counts, report, page, tile, max_tokens)
-    code_kinds = Counter({k: counts.filter_uses[k] for k in _GAP_CODE_KINDS if counts.filter_uses[k]})
-    other_kinds = Counter(
-        {k: v for k, v in counts.filter_uses.items() if k not in _GAP_CODE_KINDS}
+def _nw_lines(reports, max_tokens):
+    counts = _NwCounts()
+    for at, report in enumerate(reports, start=1):
+        _nw_add_report(counts, report, at, max_tokens)
+    calc = " · ".join(
+        f"{shape} {counts.calc_own[shape]}/{n}" for shape, n in counts.calc_tiles.most_common(_NW_TOP)
     )
-    other_numbers = Counter(
-        {k: v for k, v in counts.filter_numbers.items() if k not in _GAP_CODE_KINDS}
-    )
+    rel_kinds = Counter(kind for *_, kind in counts.rel_seen)
+    columns = Counter()
+    for (report_id, table), names in counts.typed_columns.items():
+        columns[f"{len(names)} cột"] += 1
     return [
-        f"G1. Chỉ tiêu trên ô số: {counts.numbers} · dựng cây lỗi: {counts.tree_errors}"
-        f" · SQL do code viết: {counts.code} · do model viết: {counts.model}"
-        f" · code lỗi: {counts.code_errors}",
-        f"G2. Lý do code dừng (số chỉ tiêu): {_gap_join(counts.reasons)}",
-        f"G3. Hàm DAX chưa có luật (số chỉ tiêu): {_gap_join(counts.functions, _GAP_TOP)}",
-        f"G4. Lọc kiểu code viết được (lượt): {_gap_join(code_kinds)}",
-        f"G5. Lọc kiểu code chưa viết (lượt): {_gap_join(other_kinds)}",
-        f"G6. Lọc kiểu code chưa viết (số chỉ tiêu có kiểu đó): {_gap_join(other_numbers)}",
-        f"G7. Chỉ tiêu chỉ vướng lọc: {counts.only_filter}"
-        f" · kiểu lọc trên các chỉ tiêu đó: {_gap_join(counts.only_filter_kinds)}",
+        f"H0. Chỉ tiêu trên ô số: {counts.numbers} · dựng cây lỗi: {counts.tree_errors}",
+        f"H1. Lọc trong CALCULATE code chưa đọc, dạng (chỉ tiêu có dạng đó / chỉ tiêu trên ô bị"
+        f" ảnh hưởng): {calc or 'không có'} · chỉ tiêu trên ô có ít nhất một dạng: {counts.calc_any}",
+        "H2. Hàm lạ, theo báo cáo:",
+        *(f"    {line}" for line in counts.strange_reports),
+        f"H3. Lọc trên ô kiểu khác (lượt): {_nw_join(counts.other_uses)}",
+        f"    (số chỉ tiêu): {_nw_join(counts.other_numbers)}",
+        f"H4. Quan hệ code chưa viết giữa các bảng ô đọc (số chỉ tiêu): {_nw_join(counts.rel_numbers)}"
+        f" · số quan hệ: {_nw_join(rel_kinds)}",
+        f"H5. Bảng gõ tay dừng: {_nw_join(counts.typed_tables)} · số chỉ tiêu cần:"
+        f" {_nw_join(counts.typed_numbers)}",
+        f"    ô dùng bảng thế nào (số chỉ tiêu): {_nw_join(counts.typed_uses)}",
+        f"    số cột ô dùng, mỗi bảng: {_nw_join(columns)}",
     ]
 
 
-_gap_config = load_agent_config()
-_gap_search = KnowledgeSearch.from_config(
-    dataclasses.replace(_gap_config.retrieval, refresh_seconds=0)
+_nw_config = load_agent_config()
+_nw_search = KnowledgeSearch.from_config(
+    dataclasses.replace(_nw_config.retrieval, refresh_seconds=0)
 )
 print(
     "\n".join(
-        _gap_lines(
-            _gap_search.formula_reports(AllowedDivisions.parse(DIVISIONS)),
-            _gap_config.formula_tree_max_tokens,
+        _nw_lines(
+            _nw_search.formula_reports(AllowedDivisions.parse(DIVISIONS)),
+            _nw_config.formula_tree_max_tokens,
         )
     )
 )
