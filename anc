@@ -4,6 +4,7 @@
 # Không gọi model, không ghi gì. Chỉ in mã, số và từ cố định (không tên bảng, cột, chỉ tiêu,
 # không giá trị): chụp gửi được.
 # Bản 2026-12-09 (sau B9). Bản 2: thêm T6 (vì sao lọc thành dòng //), T7 (từng bước đọc được không).
+# Bản 3: T6 in thêm cột của lọc đó nằm đâu trong knowledge (cột SQL, cột tính thêm, bảng DAX...).
 import re
 import traceback
 from collections import Counter
@@ -121,6 +122,37 @@ def _ts_parse(text):
     return f"{start}ổn"
 
 
+def _ts_where(report, table, column):
+    """Cột (table, column) nằm đâu trong knowledge đã publish: chỉ từ cố định và mã."""
+    key = (table.casefold(), column.casefold())
+    parts = []
+    named = {(t.casefold(), c.casefold()): e for (t, c), e in report.column_names.items()}
+    calc = {(t.casefold(), c.casefold()): e for (t, c), e in report.calculated_columns.items()}
+    if key in named:
+        entry = named[key]
+        parts.append(
+            f"cột SQL (kiểu {entry.data_type or 'trống'}, tên SQL {'có' if entry.sql_name else 'không'})"
+        )
+    if key in calc:
+        parts.append(f"cột tính thêm (kiểu {calc[key].data_type or 'trống'})")
+    if not parts:
+        parts.append("không có trong cột SQL lẫn cột tính thêm")
+        same_table = sum(1 for t, _ in named if t == key[0]) + sum(1 for t, _ in calc if t == key[0])
+        parts.append(f"bảng có {same_table} cột khác trong knowledge")
+    tables = {t.casefold(): e for t, e in report.table_sql.items()}
+    entry = tables.get(key[0])
+    if entry is None:
+        parts.append("bảng không có SQL trong knowledge")
+    else:
+        parts.append(
+            f"bảng: mức {entry.level} · dừng {entry.stop or 'không'}"
+            f" · hàm DAX {entry.dax_function or 'không'} · loại {entry.supply_kind or 'không'}"
+        )
+    if any((p.parameter or "").casefold() == key[0] for p in report.field_parameters):
+        parts.append("là bảng field parameter")
+    return " · ".join(parts)
+
+
 def _ts_filter_stops(report, tree):
     """Mỗi lọc thành dòng // trong khối DAX: nơi, loại điều kiện, kiểu cột, chỗ code dừng."""
     builder = _ts_dq._Builder(report, tree)
@@ -154,6 +186,8 @@ def _ts_filter_stops(report, tree):
                     f" · kiểu cột {kind or 'không có'} · {len(spec.values)} giá trị"
                     f" · ẩn={'có' if spec.masked else 'không'} · dừng {frame.name}:{frame.lineno}"
                 )
+                if spec.table is not None and spec.column is not None:
+                    found.append(f"  cột đó: {_ts_where(report, spec.table, spec.column)}")
     return found
 
 
@@ -289,7 +323,7 @@ def _ts_number(position, formula, max_tokens):
 
     # T6: vì sao lọc thành dòng // (chỗ code dừng: tên hàm và số dòng trong dax_query.py)
     stops = _ts_filter_stops(report, tree)
-    out.append(f" T6. lọc thành dòng //: {len(stops)}")
+    out.append(f" T6. lọc thành dòng //: {sum(1 for line in stops if line.startswith('['))}")
     out.extend(f"     {line}" for line in stops)
 
     # T7: code đọc được từng bước không: bản gốc, bản SQL cắt nhánh, bản khối DAX cắt nhánh
