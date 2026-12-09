@@ -1,479 +1,193 @@
-# Kiểm chỗ vướng tiếp theo khi code viết SQL. Chạy trên mọi báo cáo của DIVISIONS, không cần điền
-# gì. Dán cuối agent_chat, sau ô có DIVISIONS (như check_sql_gaps.py). Chạy vài phút.
-# In 5 dòng H1–H5:
-#   H1 lọc trong CALCULATE code chưa đọc: dạng nào (cột so với gì);
-#   H2 hàm DAX lạ (không có trong danh sách hàm của Microsoft): loại tên, theo báo cáo;
-#   H3 lọc trên ô "kiểu khác" của G5: chỗ (slicer, drillthrough…) và trạng thái (chưa chọn…);
-#   H4 quan hệ code chưa viết nằm giữa các bảng ô đọc (dự báo: code chưa tới bước này);
-#   H5 hai loại bảng gõ tay chặn nhiều ô: lý do dừng, ô dùng bảng thế nào.
-# Không gọi model, không ghi gì. Chỉ in số, tên hàm DAX của Microsoft và từ cố định: chụp gửi được.
-import dataclasses
-import re
-from collections import Counter
+# Thống kê các hàm DAX đang dùng trong mọi báo cáo đã parse, kèm tần suất.
+# Đọc thẳng bộ file báo cáo như ô "Đo bộ file báo cáo" (measure-sources), mất khoảng 10 phút.
+# Dán cuối knowledge_pipeline (sau ô %run ./reportez_setup), chạy một lần.
+# Không gọi model, không ghi gì vào knowledge. Chỉ in số, tên hàm của Microsoft và từ cố định;
+# không in tên báo cáo, bảng, cột hay công thức nào: chụp gửi được.
+# Gồm công thức của: measure, cột tính thêm, bảng DAX, nhóm tính toán (cả công thức định dạng),
+# lọc phân quyền. Không gồm measure chỉ nằm trong báo cáo nối thẳng model chung (không có model
+# trong bộ file) và phép tính trong visual.
+# Bản 2026-12-09.
+import hashlib
+import itertools
+import os
+import tempfile
+from collections import Counter, defaultdict
+from pathlib import Path
 
-from chatbot.config import load_agent_config
-from chatbot.formula import dax_expr as dx
-from chatbot.formula import face
-from chatbot.formula import locate as loc
-from chatbot.formula.tree import build_tree
-from chatbot.ingestion.powerbi.dax import DaxError, tokenize
-from chatbot.ingestion.powerbi.report_common import EMPTY_VALUE, OTHER_CONDITION
-from chatbot.knowledge import AllowedDivisions, KnowledgeSearch
+from chatbot.config import load_ingestion_config
+from chatbot.formula.dax_expr import _NOT_CALLS, _READ_FUNCTIONS, DAX_FUNCTION_NAMES
+from chatbot.ingestion import report_steps
+from chatbot.ingestion.powerbi.dax import DaxError, Token, tokenize
+from chatbot.ingestion.powerbi.parsed import PbipReadError
 
-_NW_TOP = 12  # mỗi dòng in nhiều nhất ngần này mục
-_NW_SKIPPED_PLACES = ("power_query", "native_sql", "formula")  # lọc code không đọc ở bước này
-_NW_TOTALS = ("TOTALYTD", "CLOSINGBALANCEMONTH")
-_NW_TYPED_STOPS = ("inline_rls", "inline_unreadable")
-# hàm của Microsoft mà danh sách của code chưa có (in được tên vì là tên của Microsoft)
-_NW_NEW_MICROSOFT = frozenset({"NAMEOF", "TABLEOF", "EXTERNALMEASURE"})
-_NW_PLACES = {
-    "report": "báo cáo",
-    "page": "trang",
-    "visual": "ô",
-    "slicer": "slicer",
-    "drillthrough": "drillthrough",
-    "bookmark": "bookmark",
-}
-_NW_OPERATORS = ("in", "=", "not_in", ">", ">=", "<", "<=")
-
-
-# ---------------------------------------------------------------- H1: lọc trong CALCULATE
-
-
-def _nw_side(reader, syntax, scope):
-    """Một vế của điều kiện, bằng từ cố định (không mang tên nào của báo cáo)."""
-    if reader._literal(syntax) is not None:
-        return "giá trị cố định"
-    if isinstance(syntax, dx._Ref):
-        try:
-            node = reader._ref(syntax.table, syntax.name, scope)
-        except dx.CodeSqlUnsupported:
-            return "tên không rõ"
-        return "cột" if isinstance(node, dx.Col) else "chỉ tiêu"
-    if isinstance(syntax, dx._Name):
-        return "biến" if syntax.name.casefold() in scope.variables else "tên bảng"
-    if isinstance(syntax, dx._Table):
-        return "tên bảng"
-    if isinstance(syntax, dx._Call):
-        known = syntax.function in dx.DAX_FUNCTION_NAMES
-        return f"hàm {syntax.function if known else 'khác'}"
-    if isinstance(syntax, dx._Bin):
-        if syntax.op in ("+", "-", "*", "/", "^"):
-            return "phép tính"
-        return "nối chữ" if syntax.op == "&" else "điều kiện"
-    if isinstance(syntax, dx._Neg):
-        return "phép tính"
-    if isinstance(syntax, dx._List):
-        return "danh sách có biểu thức"
-    if isinstance(syntax, dx._Let):
-        return "VAR … RETURN"
-    return "dạng khác"
+# Hàm của Microsoft có thật nhưng chưa nằm trong danh sách của code: vẫn in tên.
+_DF_MORE_NAMES = frozenset({
+    "EXTERNALMEASURE", "NAMEOF", "TABLEOF", "CLOSINGBALANCEWEEK", "OPENINGBALANCEWEEK",
+    "STARTOFWEEK", "ENDOFWEEK", "TOTALWTD", "DATESWTD", "NEXTWEEK", "PREVIOUSWEEK",
+    "COLUMNSTATISTICS", "EVALUATEANDLOG", "TOCSV", "TOJSON", "LINEST", "LINESTX",
+    "WINDOW", "INDEX", "OFFSET", "RANK", "ROWNUMBER", "ORDERBY", "PARTITIONBY", "MATCHBY",
+    "RUNNINGSUM", "MOVINGAVERAGE", "COLLAPSE", "COLLAPSEALL", "EXPAND", "EXPANDALL",
+    "FIRST", "LAST", "NEXT", "PREVIOUS", "LOOKUP", "LOOKUPWITHTOTALS", "RANGE",
+})  # fmt: skip
+_DF_MICROSOFT_PREFIXES = ("INFO.",)  # INFO.TABLES, INFO.VIEW.MEASURES, ...
+_DF_OTHER = "(hàm khác)"  # tên không phải của Microsoft (hàm báo cáo tự viết): không in tên
+_DF_UNREADABLE = "(công thức không tách được)"
+_DF_OPEN = Token("op", "(")
+_DF_PLACES = ("measure", "cột tính", "bảng DAX", "nhóm tính toán", "phân quyền")
+# tên cột của bảng tải về (không dấu, không cách)
+_DF_PLACE_COLUMNS = dict(
+    zip(_DF_PLACES, ("measure", "cot_tinh", "bang_dax", "nhom_tinh_toan", "phan_quyen"))
+)
 
 
-def _nw_shape(reader, syntax, scope):
-    if isinstance(syntax, dx._Bin) and (syntax.op in dx._COMPARISONS or syntax.op == "IN"):
-        op = syntax.op
-        left = _nw_side(reader, syntax.left, scope)
-        right = _nw_side(reader, syntax.right, scope)
-        if right == "cột" and left != "cột" and op in dx._FLIPPED:
-            left, right, op = right, left, dx._FLIPPED[op]  # cột viết trước cho dễ đọc
-        return f"{left} {op} {right}"
-    return f"{_nw_side(reader, syntax, scope)} đứng một mình"
+def _df_microsoft(name):
+    return (
+        name in DAX_FUNCTION_NAMES
+        or name in _DF_MORE_NAMES
+        or name.startswith(_DF_MICROSOFT_PREFIXES)
+    )
 
 
-def _nw_bad(reader, syntax, scope):
-    """Dạng của phần lọc code dừng với "Lọc trong CALCULATE chưa viết được"; None nếu không."""
+def _df_calls(dax):
+    """Mọi lần gọi hàm trong một công thức (tên viết hoa, mỗi lần gọi một mục); ``None`` khi
+    công thức không tách được thành từ."""
     try:
-        reader.args(syntax, scope)
+        tokens = tokenize(dax)
+    except DaxError:
         return None
-    except dx.CodeSqlUnsupported as error:
-        if error.note != dx._FILTER_ARGUMENT:
-            return None  # lý do khác (hàm, OR…): G2, G3 đã đếm
-    except Exception:  # noqa: BLE001 - ô kiểm: dạng code đọc lỗi được đếm riêng, không dừng lượt đo
-        return "code đọc lỗi"
-    match syntax:
-        case dx._Bin("&&", left, right) | dx._Call("AND", (left, right)):
-            return _nw_bad(reader, left, scope) or _nw_bad(reader, right, scope)
-        case dx._Call("KEEPFILTERS", (inner,)):
-            return _nw_bad(reader, inner, scope)
-    return _nw_shape(reader, syntax, scope)
-
-
-def _nw_children(syntax):
-    if isinstance(syntax, dx._Bin):
-        return (syntax.left, syntax.right)
-    if isinstance(syntax, (dx._Neg, dx._Not)):
-        return (syntax.of,)
-    if isinstance(syntax, dx._List):
-        return syntax.items
-    return ()
-
-
-def _nw_walk(reader, syntax, scope, found):
-    if isinstance(syntax, dx._Let):
-        for name, expression in syntax.bindings:
-            _nw_walk(reader, expression, scope, found)
-            holds_args = (
-                isinstance(expression, dx._Call) and expression.function in dx._TABLE_ARG_STARTS
-            )
-            var = dx._ArgVar(scope.depth, ()) if holds_args else dx._ValueVar()
-            scope = scope.binding(name, var)
-        _nw_walk(reader, syntax.body, scope, found)
-        return
-    if isinstance(syntax, dx._Call):
-        # như code: CALCULATE đọc lọc từ đối số 2, TOTALYTD / CLOSINGBALANCEMONTH ở đối số 3
-        filters = ()
-        if syntax.function == "CALCULATE":
-            filters = syntax.args[1:]
-        elif syntax.function in _NW_TOTALS and len(syntax.args) == 3:
-            filters = () if reader._literal(syntax.args[2]) is not None else syntax.args[2:]
-        for arg in filters:
-            shape = _nw_bad(reader, arg, scope)
-            if shape is not None:
-                found.add(shape)
-        for arg in syntax.args:
-            _nw_walk(reader, arg, scope, found)
-        return
-    for child in _nw_children(syntax):
-        _nw_walk(reader, child, scope, found)
-
-
-def _nw_calc_shapes(report, names):
-    """Mỗi chỉ tiêu (tên trong mô hình) -> các dạng lọc CALCULATE code chưa đọc trong DAX của nó."""
-    reader = dx._Reader(names)
-    shapes = {}
-    for name, measure in report.measures.items():
-        if measure.dax is None:
+    calls = []
+    for token, following in itertools.pairwise(tokens):
+        if token.kind != "name" or following != _DF_OPEN:
             continue
-        try:
-            syntax = dx._Parser(tokenize(measure.dax)).formula()
-        except (DaxError, dx._SyntaxError):
-            continue  # công thức không tách được: G2 đã đếm
-        found = set()
-        _nw_walk(reader, syntax, dx._Scope(), found)
-        if found:
-            shapes[name] = found
-    return shapes
-
-
-# ---------------------------------------------------------------- H2: hàm lạ
-
-
-def _nw_strange_kind(name, names):
-    upper = name.upper()
-    if upper in _NW_NEW_MICROSOFT or upper.startswith("INFO."):
-        return f"hàm Microsoft mới {upper}"
-    if "." in name:
-        return "tên có dấu chấm"
-    if names.table(name) is not None:
-        return "trùng tên bảng"
-    if names.measure(name) is not None:
-        return "trùng tên chỉ tiêu"
-    return "tên khác"
-
-
-def _nw_strange(report, names):
-    """Mỗi chỉ tiêu -> các (loại tên, kiểu chữ, khóa riêng của tên) của hàm lạ nó gọi."""
-    found = {}
-    for name, measure in report.measures.items():
-        if measure.dax is None:
+        name = token.name.upper()
+        if name in _NOT_CALLS:
             continue
-        try:
-            tokens = tokenize(measure.dax)
-        except DaxError:
-            continue
-        calls = set()
-        for token, following in zip(tokens, tokens[1:]):
-            if token.kind != "name" or following != dx._OPEN:
-                continue
-            upper = token.name.upper()
-            if upper in dx._NOT_CALLS or upper in dx.DAX_FUNCTION_NAMES:
-                continue
-            case = "viết hoa hết" if token.name == upper else "có chữ thường"
-            calls.add((_nw_strange_kind(token.name, names), case, upper))
-        if calls:
-            found[name] = calls
-    return found
+        calls.append(name if _df_microsoft(name) else _DF_OTHER)
+    return calls
 
 
-# ---------------------------------------------------------------- H3: lọc "kiểu khác"
+def _df_formulas(model):
+    """(nơi, công thức) của mọi công thức DAX trong một model."""
+    for table in model.tables:
+        if table.dax_expression:
+            yield "bảng DAX", table.dax_expression
+        for column in table.columns:
+            if column.expression:
+                yield "cột tính", column.expression
+        for measure in table.measures:
+            if measure.expression:
+                yield "measure", measure.expression
+    for group in model.calculation_groups:
+        for item in group.items:
+            if item.expression:
+                yield "nhóm tính toán", item.expression
+            if item.format_string_expression:
+                yield "nhóm tính toán", item.format_string_expression
+    for role in model.roles:
+        for table_filter in role.table_filters:
+            if table_filter.dax_filter:
+                yield "phân quyền", table_filter.dax_filter
 
 
-_NW_TOP_N = re.compile(r" (?:top|bottom) \d+ theo ")
-_NW_TEXT_MATCH = re.compile(r" (?:không )?(?:chứa|bắt đầu bằng|kết thúc bằng) ")
+def _df_model_key(formulas):
+    """Hai báo cáo dùng chung một model (cùng mọi công thức) chỉ tính lượt dùng một lần."""
+    digest = hashlib.sha256()
+    for place, text in sorted(formulas):
+        digest.update(place.encode())
+        digest.update(b"\0")
+        digest.update(text.encode())
+        digest.update(b"\1")
+    return digest.hexdigest()
 
 
-def _nw_is_other_kind(item):
-    """Đúng các bước của _gap_filter_kind trong check_sql_gaps.py, ra "kiểu khác"."""
-    has_column = item.table is not None and item.column is not None
-    if item.masked or EMPTY_VALUE in item.values:
-        return False
-    if item.readable and has_column and item.values:
-        if item.operator in ("in", "=", "not_in"):
-            return False
-        if item.operator in (">", ">=", "<", "<=") and len(item.values) == 1:
-            return False
-    text = item.text
-    if OTHER_CONDITION in text or " hoặc " in text or "gần nhất" in text:
-        return False
-    if _NW_TOP_N.search(text):
-        return False
-    if text.startswith("(") and "thuộc" in text:
-        return False
-    if " từ " in text and " đến " in text:
-        return False
-    if "(trống)" in text or "không trống" in text or _NW_TEXT_MATCH.search(text):
-        return False
-    return not (item.table is None and item.column is not None)
-
-
-def _nw_other_label(item):
-    place = _NW_PLACES.get(item.place, "chỗ khác")
-    if not item.readable:
-        state = "không đọc được"
-    elif item.table is None or item.column is None:
-        state = "không có cột"
-    elif not item.values:
-        state = "chưa chọn gì"
-    else:
-        op = item.operator if item.operator in _NW_OPERATORS else "khác"
-        state = f"có giá trị, phép {op}"
-    saved = " · theo trạng thái lưu" if item.default else ""
-    return f"{place} · {state}{saved}"
-
-
-# ---------------------------------------------------------------- H4: quan hệ
-
-
-def _nw_relation_kind(rel):
-    cards = f"{rel.from_cardinality}_{rel.to_cardinality}"
-    label = {
-        "many_one": "nhiều–một",
-        "one_one": "một–một",
-        "many_many": "nhiều–nhiều",
-        "one_many": "một–nhiều",
-    }.get(cards, "khác")
-    return f"{label}, hai chiều" if rel.cross_filter == "both" else label
-
-
-def _nw_hard_relations(report):
-    """Quan hệ đang bật code chưa viết (như code_sql._Writer.other_rels)."""
-    return [
-        rel
-        for rel in report.relationships
-        if rel.is_active
-        and (
-            rel.cross_filter == "both"
-            or (rel.from_cardinality, rel.to_cardinality) != ("many", "one")
-        )
-    ]
-
-
-# ---------------------------------------------------------------- H5: bảng gõ tay
-
-
-def _nw_table_of(reference):
-    """Bảng của "T[C]" hay "'T T'[C]", chữ thường."""
-    return reference.split("[", 1)[0].strip().strip("'").casefold()
-
-
-def _nw_typed_uses(tree, table):
-    table = table.casefold()
-    uses = set()
-    for level_at, level in enumerate(tree.levels):
-        for item in level.filters:
-            if (item.table or "").casefold() != table:
-                continue
-            if item.place == "formula":
-                uses.add("lọc trong công thức")
-            elif level_at == 0 and item.place not in _NW_SKIPPED_PLACES:
-                uses.add("lọc trên ô/trang/slicer")
-    if any(_nw_table_of(group) == table for group in tree.groups_by):
-        uses.add("chia theo cột của bảng")
-    if any(column.table.casefold() == table for column in tree.columns):
-        uses.add("đọc cột của bảng")
-    if any(table in (join.from_table.casefold(), join.to_table.casefold()) for join in tree.joins):
-        uses.add("nằm trên đường nối")
-    return uses or {"bảng khác cần nó"}
-
-
-# ---------------------------------------------------------------- đếm và in
-
-
-@dataclasses.dataclass
-class _NwCounts:
-    numbers: int = 0
-    tree_errors: int = 0
-    calc_own: Counter = dataclasses.field(default_factory=Counter)
-    calc_tiles: Counter = dataclasses.field(default_factory=Counter)
-    calc_any: int = 0
-    strange_reports: list = dataclasses.field(default_factory=list)
-    other_uses: Counter = dataclasses.field(default_factory=Counter)
-    other_numbers: Counter = dataclasses.field(default_factory=Counter)
-    rel_numbers: Counter = dataclasses.field(default_factory=Counter)
-    rel_seen: set = dataclasses.field(default_factory=set)
-    typed_tables: Counter = dataclasses.field(default_factory=Counter)
-    typed_numbers: Counter = dataclasses.field(default_factory=Counter)
-    typed_uses: Counter = dataclasses.field(default_factory=Counter)
-    typed_columns: dict = dataclasses.field(default_factory=dict)
-
-
-def _nw_measures(report, tile):
-    """Các chỉ tiêu của ô, như check_sql_gaps.py lấy."""
-    for field in tile.fields:
-        if field.kind == "measure":
-            yield field.name
-        elif field.kind == "aggregation" and field.aggregation is not None:
-            implicit = report.implicit.get((field.table, field.name, field.aggregation))
-            if implicit is not None:
-                yield implicit
-
-
-def _nw_chain(report, names, start):
-    """Tên trong mô hình của chỉ tiêu ``start`` và mọi chỉ tiêu nó gọi."""
-    seen = set()
-    wanted = [start]
-    while wanted:
-        found = names.measure(wanted.pop())
-        if found is None or found in seen:
-            continue
-        seen.add(found)
-        wanted.extend(report.measures[found].depends_on)
-    return seen
-
-
-def _nw_add_report(counts, report, at, max_tokens):
-    names = dx.DaxNames.of(report)
-    shapes = _nw_calc_shapes(report, names)
-    strange = _nw_strange(report, names)
-    for found in shapes.values():
-        counts.calc_own.update(found)
-    hard = _nw_hard_relations(report)
-    for entry in report.table_sql.values():
-        if entry.stop in _NW_TYPED_STOPS:
-            counts.typed_tables[f"{entry.stop}:{entry.stop_detail or 'không ghi'}"] += 1
-    tile_numbers = 0
-    strange_tiles = Counter()
-    for page in report.pages:
-        for tile in face.number_tiles(page):
-            if tile.layout is None:
-                continue
-            for measure_name in _nw_measures(report, tile):
-                counts.numbers += 1
-                tile_numbers += 1
-                chain = _nw_chain(report, names, measure_name)
-                calc = set().union(*(shapes.get(name, set()) for name in chain))
-                counts.calc_tiles.update(calc)
-                counts.calc_any += bool(calc)
-                strange_tiles.update(
-                    {kind for name in chain for kind, _, _ in strange.get(name, set())}
-                )
-                target = loc.FormulaTarget(
-                    report_id=report.report_id,
-                    measure_name=measure_name,
-                    calc_item=None,
-                    page_id=page.page_id,
-                    visual_id=tile.visual_id,
-                    chart_choices=(),
-                    found_by="image",
-                    image_text=None,
-                )
-                try:
-                    tree = build_tree(
-                        report, target, question="", image_text=None, max_tokens=max_tokens
-                    )
-                except ValueError:
-                    counts.tree_errors += 1
+def _df_count(reads):
+    pairs = [item for item in reads if not isinstance(item.read, PbipReadError)]
+    uses = Counter()  # lượt gọi, mỗi model tính một lần
+    formulas_using = Counter()  # số công thức có gọi hàm, mỗi model tính một lần
+    by_place = defaultdict(Counter)
+    reports_using = defaultdict(set)
+    formula_count = Counter()
+    unreadable = Counter()
+    seen_models = {}
+    for at, item in enumerate(pairs):
+        _report, model = item.read
+        formulas = list(_df_formulas(model))
+        key = _df_model_key(formulas)
+        first_time = key not in seen_models
+        names_here = seen_models.setdefault(key, set())
+        if first_time:
+            for place, text in formulas:
+                formula_count[place] += 1
+                calls = _df_calls(text)
+                if calls is None:
+                    unreadable[place] += 1
                     continue
-                _nw_add_tree(counts, report, tree, hard)
-    calls = {call for found in strange.values() for call in found}
-    kinds = Counter(kind for kind, _, _ in calls)
-    cases = Counter(f"{kind}, {case}" for kind, case, _ in calls)
-    own = Counter(kind for found in strange.values() for kind in {k for k, _, _ in found})
-    parts = [
-        f"{kind}: {kinds[kind]} tên · {own[kind]} chỉ tiêu gọi thẳng"
-        f" · {strange_tiles[kind]} chỉ tiêu trên ô bị ảnh hưởng"
-        for kind in sorted(kinds, key=lambda k: -strange_tiles[k])
+                for name in calls:
+                    uses[name] += 1
+                    by_place[name][place] += 1
+                for name in set(calls):
+                    formulas_using[name] += 1
+                names_here.update(calls)
+        for name in names_here:
+            reports_using[name].add(at)
+    rows = []
+    for rank, (name, count) in enumerate(uses.most_common(), start=1):
+        rows.append({
+            "hang": rank,
+            "ham": name,
+            "luot_dung": count,
+            "so_cong_thuc": formulas_using[name],
+            "so_bao_cao": len(reports_using[name]),
+            **{_DF_PLACE_COLUMNS[place]: by_place[name][place] for place in _DF_PLACES},
+            "code_doc_duoc": (
+                "" if name == _DF_OTHER else ("có" if name in _READ_FUNCTIONS else "chưa")
+            ),
+        })  # fmt: skip
+    summary = {
+        "reports": len(reads),
+        "read": len(pairs),
+        "models": len(seen_models),
+        "formulas": formula_count,
+        "unreadable": unreadable,
+    }
+    return rows, summary
+
+
+def _df_lines(rows, summary):
+    formulas = summary["formulas"]
+    unreadable = summary["unreadable"]
+    places = " · ".join(f"{place} {formulas[place]}" for place in _DF_PLACES)
+    bad = sum(unreadable.values())
+    lines = [
+        f"D0. Báo cáo có model: {summary['reports']} · đọc được: {summary['read']}"
+        f" · model khác nhau: {summary['models']} (model dùng chung chỉ đếm một lần)",
+        f"D1. Công thức DAX: {sum(formulas.values())} ({places})",
+        f"D2. Công thức không tách được (không đếm): {bad}"
+        + (f" ({' · '.join(f'{p} {n}' for p, n in unreadable.items())})" if bad else ""),
+        f"D3. Số hàm khác nhau: {len(rows)} · tổng lượt gọi: {sum(r['luot_dung'] for r in rows)}",
+        "D4. Hạng. Hàm — lượt dùng · số công thức · số báo cáo · theo nơi · code đọc được",
     ]
-    if cases:
-        parts.append("kiểu chữ: " + " · ".join(f"{k} {v}" for k, v in cases.most_common()))
-    counts.strange_reports.append(
-        f"#{at} ({tile_numbers} chỉ tiêu trên ô): " + ("; ".join(parts) if parts else "không có")
-    )
-
-
-def _nw_add_tree(counts, report, tree, hard):
-    filters = [
-        item
-        for item in (tree.levels[0].filters if tree.levels else ())
-        if item.place not in _NW_SKIPPED_PLACES and _nw_is_other_kind(item)
-    ]
-    labels = [_nw_other_label(item) for item in filters]
-    counts.other_uses.update(labels)
-    counts.other_numbers.update(set(labels))
-    tables = {source.pbi_table.casefold() for source in tree.sources}
-    kinds = set()
-    for rel in hard:
-        if rel.from_table.casefold() in tables and rel.to_table.casefold() in tables:
-            kind = _nw_relation_kind(rel)
-            kinds.add(kind)
-            counts.rel_seen.add((report.report_id, rel.from_table, rel.to_table, kind))
-    counts.rel_numbers.update(kinds)
-    stops = set()
-    uses = set()
-    for supply in tree.supply:
-        if supply.stop not in _NW_TYPED_STOPS:
-            continue
-        stops.add(supply.stop)
-        uses.update(f"{supply.stop}: {use}" for use in _nw_typed_uses(tree, supply.table))
-        key = (report.report_id, supply.table.casefold())
-        counts.typed_columns.setdefault(key, set()).update(name for name, _ in supply.columns)
-    counts.typed_numbers.update(stops)
-    counts.typed_uses.update(uses)
-
-
-def _nw_join(counter, limit=_NW_TOP):
-    items = counter.most_common(limit)
-    return " · ".join(f"{name} {count}" for name, count in items) if items else "không có"
-
-
-def _nw_lines(reports, max_tokens):
-    counts = _NwCounts()
-    for at, report in enumerate(reports, start=1):
-        _nw_add_report(counts, report, at, max_tokens)
-    calc = " · ".join(
-        f"{shape} {counts.calc_own[shape]}/{n}" for shape, n in counts.calc_tiles.most_common(_NW_TOP)
-    )
-    rel_kinds = Counter(kind for *_, kind in counts.rel_seen)
-    columns = Counter()
-    for (report_id, table), names in counts.typed_columns.items():
-        columns[f"{len(names)} cột"] += 1
-    return [
-        f"H0. Chỉ tiêu trên ô số: {counts.numbers} · dựng cây lỗi: {counts.tree_errors}",
-        f"H1. Lọc trong CALCULATE code chưa đọc, dạng (chỉ tiêu có dạng đó / chỉ tiêu trên ô bị"
-        f" ảnh hưởng): {calc or 'không có'} · chỉ tiêu trên ô có ít nhất một dạng: {counts.calc_any}",
-        "H2. Hàm lạ, theo báo cáo:",
-        *(f"    {line}" for line in counts.strange_reports),
-        f"H3. Lọc trên ô kiểu khác (lượt): {_nw_join(counts.other_uses)}",
-        f"    (số chỉ tiêu): {_nw_join(counts.other_numbers)}",
-        f"H4. Quan hệ code chưa viết giữa các bảng ô đọc (số chỉ tiêu): {_nw_join(counts.rel_numbers)}"
-        f" · số quan hệ: {_nw_join(rel_kinds)}",
-        f"H5. Bảng gõ tay dừng: {_nw_join(counts.typed_tables)} · số chỉ tiêu cần:"
-        f" {_nw_join(counts.typed_numbers)}",
-        f"    ô dùng bảng thế nào (số chỉ tiêu): {_nw_join(counts.typed_uses)}",
-        f"    số cột ô dùng, mỗi bảng: {_nw_join(columns)}",
-    ]
-
-
-_nw_config = load_agent_config()
-_nw_search = KnowledgeSearch.from_config(
-    dataclasses.replace(_nw_config.retrieval, refresh_seconds=0)
-)
-print(
-    "\n".join(
-        _nw_lines(
-            _nw_search.formula_reports(AllowedDivisions.parse(DIVISIONS)),
-            _nw_config.formula_tree_max_tokens,
+    for row in rows:
+        where = ", ".join(
+            f"{place} {row[_DF_PLACE_COLUMNS[place]]}"
+            for place in _DF_PLACES
+            if row[_DF_PLACE_COLUMNS[place]]
         )
-    )
-)
+        lines.append(
+            f"    {row['hang']}. {row['ham']} — {row['luot_dung']} · {row['so_cong_thuc']}"
+            f" · {row['so_bao_cao']} · {where} · {row['code_doc_duoc'] or '-'}"
+        )
+    return lines
+
+
+_df_config = load_ingestion_config(dict(os.environ))
+with tempfile.TemporaryDirectory(prefix="reportez-dax-functions-") as _df_work:
+    _df_found = report_steps.find_projects(_df_config, Path(_df_work))
+    _df_reads = list(report_steps.read_matched(_df_found.match))
+_df_rows, _df_summary = _df_count(_df_reads)
+print("\n".join(_df_lines(_df_rows, _df_summary)))
+if _df_rows:
+    import pandas as pd
+
+    # Bảng để tải về: nút tải ở góc bảng (CSV hoặc Excel).
+    display(spark.createDataFrame(pd.DataFrame(_df_rows)))  # display, spark: Databricks có sẵn
