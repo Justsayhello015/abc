@@ -1,0 +1,23 @@
+EVALUATE UNION(
+VAR v=FORMAT(1234.5, "#,##0.00", "vi-VN") RETURN ROW("ca","f26","kq",IFERROR(IF(ISBLANK(v),"TRONG",v&""),"LOI")),
+VAR v=FORMAT(1234.5, "#,##0.00", "en-US") RETURN ROW("ca","f27","kq",IFERROR(IF(ISBLANK(v),"TRONG",v&""),"LOI")),
+VAR v=FORMAT(1234.5, "Currency", "vi-VN") RETURN ROW("ca","f35","kq",IFERROR(IF(ISBLANK(v),"TRONG",v&""),"LOI")),
+VAR v=FORMAT(DATE(2026, 1, 5), "mmm yyyy", "vi-VN") RETURN ROW("ca","f57","kq",IFERROR(IF(ISBLANK(v),"TRONG",v&""),"LOI")),
+VAR v=FORMAT(DATE(2026, 1, 5), "mmmm", "vi-VN") RETURN ROW("ca","f58","kq",IFERROR(IF(ISBLANK(v),"TRONG",v&""),"LOI")),
+VAR v=FORMAT(DATE(2026, 1, 5), "dddd", "vi-VN") RETURN ROW("ca","f59","kq",IFERROR(IF(ISBLANK(v),"TRONG",v&""),"LOI")),
+VAR v=FORMAT(DATE(2026, 1, 5), "Short Date", "vi-VN") RETURN ROW("ca","f60","kq",IFERROR(IF(ISBLANK(v),"TRONG",v&""),"LOI")),
+VAR v=FORMAT(DATE(2026, 1, 5), "Long Date", "vi-VN") RETURN ROW("ca","f67","kq",IFERROR(IF(ISBLANK(v),"TRONG",v&""),"LOI")),
+VAR v=FORMAT(DATE(2026, 1, 5) + TIME(13, 5, 7), "General Date", "vi-VN") RETURN ROW("ca","f68","kq",IFERROR(IF(ISBLANK(v),"TRONG",v&""),"LOI")),
+VAR v=CONCATENATEX(GENERATESERIES(1, 12), FORMAT(DATE(2026, [Value], 1), "mmmm", "vi-VN"), "|", [Value]) RETURN ROW("ca","f80","kq",IFERROR(IF(ISBLANK(v),"TRONG",v&""),"LOI")),
+VAR v=CONCATENATEX(GENERATESERIES(1, 12), FORMAT(DATE(2026, [Value], 1), "mmm", "vi-VN"), "|", [Value]) RETURN ROW("ca","f81","kq",IFERROR(IF(ISBLANK(v),"TRONG",v&""),"LOI")),
+VAR v=CONCATENATEX(GENERATESERIES(4, 10), FORMAT(DATE(2026, 1, [Value]), "dddd", "vi-VN"), "|", [Value]) RETURN ROW("ca","f82","kq",IFERROR(IF(ISBLANK(v),"TRONG",v&""),"LOI")),
+VAR v=CONCATENATEX(GENERATESERIES(4, 10), FORMAT(DATE(2026, 1, [Value]), "ddd", "vi-VN"), "|", [Value]) RETURN ROW("ca","f83","kq",IFERROR(IF(ISBLANK(v),"TRONG",v&""),"LOI")),
+VAR v=FORMAT(TIME(9, 0, 0), "AM/PM", "vi-VN") & "|" & FORMAT(TIME(15, 0, 0), "AM/PM", "vi-VN") RETURN ROW("ca","f84","kq",IFERROR(IF(ISBLANK(v),"TRONG",v&""),"LOI")),
+VAR v=CONCATENATEX(GENERATESERIES(1, 12), FORMAT(DATE(2026, [Value], 1), "mmm", "en-US"), "|", [Value]) RETURN ROW("ca","f85","kq",IFERROR(IF(ISBLANK(v),"TRONG",v&""),"LOI")),
+VAR v=CONCATENATEX(GENERATESERIES(4, 10), FORMAT(DATE(2026, 1, [Value]), "ddd", "en-US"), "|", [Value]) RETURN ROW("ca","f86","kq",IFERROR(IF(ISBLANK(v),"TRONG",v&""),"LOI")),
+VAR v=FORMAT(1234.5, "Standard", "vi-VN") RETURN ROW("ca","f87","kq",IFERROR(IF(ISBLANK(v),"TRONG",v&""),"LOI")),
+VAR v=FORMAT(0.125, "Percent", "vi-VN") RETURN ROW("ca","f88","kq",IFERROR(IF(ISBLANK(v),"TRONG",v&""),"LOI")),
+VAR v=FORMAT(DATE(2026, 1, 5) + TIME(13, 5, 7), "Long Time", "vi-VN") RETURN ROW("ca","f89","kq",IFERROR(IF(ISBLANK(v),"TRONG",v&""),"LOI")),
+VAR v=FORMAT(1234.5, "General Number", "vi-VN") RETURN ROW("ca","f90","kq",IFERROR(IF(ISBLANK(v),"TRONG",v&""),"LOI"))
+)
+ORDER BY [ca]
