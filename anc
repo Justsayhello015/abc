@@ -1,347 +1,445 @@
-# Kiểm câu trả lời mới nhất: vì sao code không tự viết SQL, và khối DAX có chỗ nào sai cú pháp.
-# Dán vào một ô mới NGAY SAU ô 7 của agent_chat, chạy ô 7 trước (ô này dùng why_rows và
-# _formula_report của ô 7). Dựng lại cây của từng chỉ tiêu như lúc hỏi lại "cho xem SQL".
-# Không gọi model, không ghi gì. Chỉ in mã, số và từ cố định (không tên bảng, cột, chỉ tiêu,
-# không giá trị): chụp gửi được.
-# Bản 2026-12-09 (sau B9). Bản 2: thêm T6 (vì sao lọc thành dòng //), T7 (từng bước đọc được không).
-# Bản 3: T6 in thêm cột của lọc đó nằm đâu trong knowledge (cột SQL, cột tính thêm, bảng DAX...).
+# Đo độ phủ DAX và Power Query, để lên kế hoạch chuyển đủ mọi trường hợp sang SQL.
+# Đọc thẳng bộ file báo cáo như ô "Đo bộ file báo cáo" (measure-sources), mất khoảng 10–15 phút.
+# Dán cuối knowledge_pipeline (sau ô %run ./reportez_setup), chạy một lần.
+# Không gọi model, không ghi gì vào knowledge. Chỉ in số, tên hàm của Microsoft và từ cố định;
+# không in tên báo cáo, bảng, cột, bước, công thức hay giá trị ô nào: chụp gửi được.
+# In hai phần:
+#   D0–D4: mọi hàm DAX đang dùng (measure, cột tính thêm, bảng DAX, nhóm tính toán, lọc phân
+#          quyền), số lượt dùng, code đã đọc được chưa;
+#   P0–P5: mọi hàm Power Query (M) ở các bước của bảng, code viết SQL được chưa; bảng gõ tay
+#          code dừng ở bước nào (hàm của bước và lý do).
+# Cuối ô có hai bảng tải về được (nút tải ở góc bảng): gửi file thay ảnh cũng được.
+# Bản 2026-12-10.
+import hashlib
+import itertools
+import os
 import re
-import traceback
-from collections import Counter
+import tempfile
+from collections import Counter, defaultdict
+from pathlib import Path
 
-import chatbot.formula.code_sql as _ts_code
-import chatbot.formula.dax_expr as _ts_dx
-import chatbot.formula.dax_query as _ts_dq
-from chatbot.agent.history import parse_reply_meta
-from chatbot.config import load_agent_config
-from chatbot.formula.dax_query import _step_texts, dax_box
-from chatbot.formula.locate import FormulaTarget
-from chatbot.formula.sql_check import SqlReading, read_sql_coded
-from chatbot.formula.tree import build_tree
-from chatbot.formula.unfold import unsplit_columns
-from chatbot.ingestion.powerbi.dax import DaxError, tokenize
+from chatbot.config import load_ingestion_config
+from chatbot.formula.dax_expr import _NOT_CALLS, _READ_FUNCTIONS, DAX_FUNCTION_NAMES
+from chatbot.ingestion import report_steps
+from chatbot.ingestion.powerbi import inline_steps as pq_ist
+from chatbot.ingestion.powerbi import mquery as pq_mq
+from chatbot.ingestion.powerbi import table_sql as pq_ts
+from chatbot.ingestion.powerbi.dax import DaxError, Token, tokenize
+from chatbot.ingestion.powerbi.model_common import model_queries
+from chatbot.ingestion.powerbi.parsed import PbipReadError
 
-# Lý do code dừng, theo câu cố định của code; lý do có tên chỉ in nhóm
-_TS_REASONS = (
-    (re.compile(r"^SQL code viết chưa qua kiểm"), "R1 SQL code viết chưa qua kiểm (xem T3)"),
-    (re.compile(r"^Công thức đọc bảng .+ bảng có lọc mà không quan hệ nào"),
-     "R2 công thức đọc bảng có lọc mà không quan hệ nào nối tới số liệu"),
-    (re.compile(r"^Công thức DAX chưa đọc được"), "R3 công thức chưa đọc được"),
-    (re.compile(r"không có trong mô hình\.?$"), "R4 tên không có trong mô hình"),
-    (re.compile(r"^Code chưa viết được \S+"), "R5 hàm chưa có luật"),
-    (re.compile(r"^Dạng DAX này code chưa viết được"), "R6 dạng DAX chưa viết được"),
-    (re.compile(r"^Lọc "), "R7 lọc chưa viết được"),
-    (re.compile(r"^Quan hệ |^CROSSFILTER |^Có hai đường lọc|^Không có quan hệ"),
-     "R8 quan hệ chưa viết được"),
-    (re.compile(r"^Bảng .+ chưa có SQL|^Bảng .+ chưa có cột|^Bảng .+ không nối được"),
-     "R9 bảng chưa có SQL hoặc không nối được"),
-    (re.compile(r"^Cột "), "R10 cột chưa viết được"),
-)
-_TS_STEP = re.compile(r"^\s*// Bước \d+")
-_TS_COMMENT_KINDS = (
-    ("// Lọc", "lọc"),
-    ("// Chọn theo câu hỏi", "chọn theo câu hỏi"),
-    ("// Cột chia", "cột chia"),
-    ("// Nhóm tính toán", "nhóm tính toán"),
+# Hàm của Microsoft có thật nhưng chưa nằm trong danh sách của code: vẫn in tên.
+_DF_MORE_NAMES = frozenset({
+    "EXTERNALMEASURE", "NAMEOF", "TABLEOF", "CLOSINGBALANCEWEEK", "OPENINGBALANCEWEEK",
+    "STARTOFWEEK", "ENDOFWEEK", "TOTALWTD", "DATESWTD", "NEXTWEEK", "PREVIOUSWEEK",
+    "COLUMNSTATISTICS", "EVALUATEANDLOG", "TOCSV", "TOJSON", "LINEST", "LINESTX",
+    "WINDOW", "INDEX", "OFFSET", "RANK", "ROWNUMBER", "ORDERBY", "PARTITIONBY", "MATCHBY",
+    "RUNNINGSUM", "MOVINGAVERAGE", "COLLAPSE", "COLLAPSEALL", "EXPAND", "EXPANDALL",
+    "FIRST", "LAST", "NEXT", "PREVIOUS", "LOOKUP", "LOOKUPWITHTOTALS", "RANGE",
+})  # fmt: skip
+_DF_MICROSOFT_PREFIXES = ("INFO.",)  # INFO.TABLES, INFO.VIEW.MEASURES, ...
+_DF_OTHER = "(hàm khác)"  # tên không phải của Microsoft (hàm báo cáo tự viết): không in tên
+_DF_UNREADABLE = "(công thức không tách được)"
+_DF_OPEN = Token("op", "(")
+_DF_PLACES = ("measure", "cột tính", "bảng DAX", "nhóm tính toán", "phân quyền")
+# tên cột của bảng tải về (không dấu, không cách)
+_DF_PLACE_COLUMNS = dict(
+    zip(_DF_PLACES, ("measure", "cot_tinh", "bang_dax", "nhom_tinh_toan", "phan_quyen"))
 )
 
 
-def _ts_reason(note):
-    text = note.strip()
-    for pattern, label in _TS_REASONS:
-        if pattern.search(text):
-            return label
-    return "R0 lý do khác: " + " ".join(re.sub(r"\[[^\]]*\]|'[^']*'|\S*\.\S*", "…", text).split()[:6])
+def _df_microsoft(name):
+    return (
+        name in DAX_FUNCTION_NAMES
+        or name in _DF_MORE_NAMES
+        or name.startswith(_DF_MICROSOFT_PREFIXES)
+    )
 
 
-def _ts_lint(text):
-    """Lỗi cú pháp dễ thấy của một đoạn DAX: không đọc được, ngoặc lệch, dấu phẩy thừa."""
+def _df_calls(dax):
+    """Mọi lần gọi hàm trong một công thức (tên viết hoa, mỗi lần gọi một mục); ``None`` khi
+    công thức không tách được thành từ."""
     try:
-        tokens = tokenize(text)
+        tokens = tokenize(dax)
     except DaxError:
-        return "không đọc được (chuỗi hay chú thích chưa đóng?)"
-    depth, worst = 0, 0
-    problems = []
-    for i, token in enumerate(tokens):
-        if token.kind != "op":
+        return None
+    calls = []
+    for token, following in itertools.pairwise(tokens):
+        if token.kind != "name" or following != _DF_OPEN:
             continue
-        if token.name == "(":
-            depth += 1
-        elif token.name == ")":
-            depth -= 1
-            worst = min(worst, depth)
-            if i > 0 and tokens[i - 1].kind == "op" and tokens[i - 1].name == ",":
-                problems.append("dấu phẩy ngay trước )")
-        elif token.name == "," and i > 0 and tokens[i - 1].kind == "op" and tokens[i - 1].name in ("(", ","):
-            problems.append("dấu phẩy thừa")
-    if depth != 0 or worst < 0:
-        problems.append(f"ngoặc lệch {depth:+d}")
-    return " · ".join(dict.fromkeys(problems)) or "ổn"
+        name = token.name.upper()
+        if name in _NOT_CALLS:
+            continue
+        calls.append(name if _df_microsoft(name) else _DF_OTHER)
+    return calls
 
 
-# T7: từ khóa DAX in nguyên; tên hàm Microsoft in nguyên; tên khác (biến) in "x"
-_TS_WORDS = frozenset({"VAR", "RETURN", "TRUE", "FALSE", "IN", "NOT", "ASC", "DESC", "BLANK"})
+def _df_formulas(model):
+    """(nơi, công thức) của mọi công thức DAX trong một model."""
+    for table in model.tables:
+        if table.dax_expression:
+            yield "bảng DAX", table.dax_expression
+        for column in table.columns:
+            if column.expression:
+                yield "cột tính", column.expression
+        for measure in table.measures:
+            if measure.expression:
+                yield "measure", measure.expression
+    for group in model.calculation_groups:
+        for item in group.items:
+            if item.expression:
+                yield "nhóm tính toán", item.expression
+            if item.format_string_expression:
+                yield "nhóm tính toán", item.format_string_expression
+    for role in model.roles:
+        for table_filter in role.table_filters:
+            if table_filter.dax_filter:
+                yield "phân quyền", table_filter.dax_filter
 
 
-def _ts_mask(token):
-    if token.kind == "name":
-        upper = token.name.upper()
-        return upper if upper in _TS_WORDS or upper in _ts_dx.DAX_FUNCTION_NAMES else "x"
-    if token.kind == "ref":
-        return "T[c]" if token.table else "[m]"
-    if token.kind == "table":
-        return "'T'"
-    if token.kind == "string":
-        return '"…"'
-    if token.kind == "number":
-        return "n"
-    return token.name
+def _df_model_key(formulas):
+    """Hai báo cáo dùng chung một model (cùng mọi công thức) chỉ tính lượt dùng một lần."""
+    digest = hashlib.sha256()
+    for place, text in sorted(formulas):
+        digest.update(place.encode())
+        digest.update(b"\0")
+        digest.update(text.encode())
+        digest.update(b"\1")
+    return digest.hexdigest()
 
 
-def _ts_parse(text):
-    """Code đọc đoạn DAX được không; không được thì câu cố định của code và hình quanh chỗ hỏng
-    (tên thay bằng chữ)."""
-    if text is None:
-        return "thiếu DAX"
-    try:
-        tokens = tokenize(text)
-    except DaxError:
-        return "không tách được từ"
-    if not tokens:
-        return "trống"
-    start = "mở đầu RETURN · " if tokens[0].kind == "name" and tokens[0].name.upper() == "RETURN" else ""
-    parser = _ts_dx._Parser(tokens)
-    try:
-        parser.formula()
-    except _ts_dx._SyntaxError as error:
-        at = min(parser.at, len(tokens))
-        window = [_ts_mask(t) for t in tokens[max(0, at - 8) : at]]
-        window.append("»" + (_ts_mask(tokens[at]) if at < len(tokens) else "HẾT") + "«")
-        window += [_ts_mask(t) for t in tokens[at + 1 : at + 5]]
-        return f"{start}hỏng: {error} · {' '.join(window)}"
-    return f"{start}ổn"
-
-
-def _ts_where(report, table, column):
-    """Cột (table, column) nằm đâu trong knowledge đã publish: chỉ từ cố định và mã."""
-    key = (table.casefold(), column.casefold())
-    parts = []
-    named = {(t.casefold(), c.casefold()): e for (t, c), e in report.column_names.items()}
-    calc = {(t.casefold(), c.casefold()): e for (t, c), e in report.calculated_columns.items()}
-    if key in named:
-        entry = named[key]
-        parts.append(
-            f"cột SQL (kiểu {entry.data_type or 'trống'}, tên SQL {'có' if entry.sql_name else 'không'})"
-        )
-    if key in calc:
-        parts.append(f"cột tính thêm (kiểu {calc[key].data_type or 'trống'})")
-    if not parts:
-        parts.append("không có trong cột SQL lẫn cột tính thêm")
-        same_table = sum(1 for t, _ in named if t == key[0]) + sum(1 for t, _ in calc if t == key[0])
-        parts.append(f"bảng có {same_table} cột khác trong knowledge")
-    tables = {t.casefold(): e for t, e in report.table_sql.items()}
-    entry = tables.get(key[0])
-    if entry is None:
-        parts.append("bảng không có SQL trong knowledge")
-    else:
-        parts.append(
-            f"bảng: mức {entry.level} · dừng {entry.stop or 'không'}"
-            f" · hàm DAX {entry.dax_function or 'không'} · loại {entry.supply_kind or 'không'}"
-        )
-    if any((p.parameter or "").casefold() == key[0] for p in report.field_parameters):
-        parts.append("là bảng field parameter")
-    return " · ".join(parts)
-
-
-def _ts_filter_stops(report, tree):
-    """Mỗi lọc thành dòng // trong khối DAX: nơi, loại điều kiện, kiểu cột, chỗ code dừng."""
-    builder = _ts_dq._Builder(report, tree)
-    picked = {(t.casefold(), c.casefold()) for t, c, _ in builder._picks()}
-    own = tree.levels[0].filters if tree.levels else ()
-    found = []
-    for group, items in (("ô", own), ("không nối", tree.unrelated_filters)):
-        for item in _ts_dq._not_on(items, picked):
-            if item.place in _ts_dq._NOT_TILE_FILTERS or _ts_dq._is_idle_slicer(item):
-                continue
-            spec = None
-            try:
-                spec = _ts_dq._spec_of(item)
-                if spec.operator in ("top", "bottom"):
-                    builder._ranked(spec)
-                elif spec.table is None and spec.operator not in _ts_dq._COMPOUND | _ts_dq._TUPLES:
-                    builder._on_value(spec)
-                else:
-                    builder._argument(spec)
-            except _ts_dq._Stop as stop:
-                frame = traceback.extract_tb(stop.__traceback__)[-1]
-                place = _ts_dq._PLACE_NAMES.get(item.place, item.place)
-                if spec is None:
-                    found.append(f"[{group}, {place}] đọc được=không · dừng {frame.name}:{frame.lineno}")
+def _df_count(reads):
+    pairs = [item for item in reads if not isinstance(item.read, PbipReadError)]
+    uses = Counter()  # lượt gọi, mỗi model tính một lần
+    formulas_using = Counter()  # số công thức có gọi hàm, mỗi model tính một lần
+    by_place = defaultdict(Counter)
+    reports_using = defaultdict(set)
+    formula_count = Counter()
+    unreadable = Counter()
+    seen_models = {}
+    for at, item in enumerate(pairs):
+        _report, model = item.read
+        formulas = list(_df_formulas(model))
+        key = _df_model_key(formulas)
+        first_time = key not in seen_models
+        names_here = seen_models.setdefault(key, set())
+        if first_time:
+            for place, text in formulas:
+                formula_count[place] += 1
+                calls = _df_calls(text)
+                if calls is None:
+                    unreadable[place] += 1
                     continue
-                kind = None
-                if spec.table is not None and spec.column is not None:
-                    kind = builder.types.get((spec.table.casefold(), spec.column.casefold()))
-                found.append(
-                    f"[{group}, {place}] điều kiện {spec.operator} · có cột={'có' if spec.column else 'không'}"
-                    f" · kiểu cột {kind or 'không có'} · {len(spec.values)} giá trị"
-                    f" · ẩn={'có' if spec.masked else 'không'} · dừng {frame.name}:{frame.lineno}"
-                )
-                if spec.table is not None and spec.column is not None:
-                    found.append(f"  cột đó: {_ts_where(report, spec.table, spec.column)}")
-    return found
+                for name in calls:
+                    uses[name] += 1
+                    by_place[name][place] += 1
+                for name in set(calls):
+                    formulas_using[name] += 1
+                names_here.update(calls)
+        for name in names_here:
+            reports_using[name].add(at)
+    rows = []
+    for rank, (name, count) in enumerate(uses.most_common(), start=1):
+        rows.append({
+            "hang": rank,
+            "ham": name,
+            "luot_dung": count,
+            "so_cong_thuc": formulas_using[name],
+            "so_bao_cao": len(reports_using[name]),
+            **{_DF_PLACE_COLUMNS[place]: by_place[name][place] for place in _DF_PLACES},
+            "code_doc_duoc": (
+                "" if name == _DF_OTHER else ("có" if name in _READ_FUNCTIONS else "chưa")
+            ),
+        })  # fmt: skip
+    summary = {
+        "reports": len(reads),
+        "read": len(pairs),
+        "models": len(seen_models),
+        "formulas": formula_count,
+        "unreadable": unreadable,
+    }
+    return rows, summary
 
 
-def _ts_latest(rows):
-    answers = sorted(
-        (row for row in rows if row.get("role") == "assistant"),
-        key=lambda row: str(row.get("sent_at")),
-        reverse=True,
-    )
-    for row in answers:
-        meta = parse_reply_meta(row.get("reply_meta"))
-        if meta is None:
-            continue
-        formulas = [meta.formula] if meta.formula is not None else []
-        formulas += [number.formula for number in meta.numbers]
-        if formulas:
-            return formulas
-    return []
-
-
-def _ts_number(position, formula, max_tokens):
-    out = [f"Số {position}:"]
-    report = _formula_report(formula.report_id)
-    if report is None:
-        return [*out, " T1. báo cáo không nằm trong quyền xem đang đặt"]
-    target = FormulaTarget(
-        report_id=formula.report_id,
-        measure_name=formula.measure_name,
-        calc_item=formula.calc_item,
-        page_id=formula.page_id,
-        visual_id=formula.visual_id,
-        chart_choices=(),
-        found_by="history",
-        image_text=None,
-    )
-    try:
-        tree = build_tree(
-            report,
-            target,
-            question=formula.branch_value or "",
-            image_text=None,
-            max_tokens=max_tokens,
-            picked=formula.picked_values,
-        )
-    except ValueError:
-        return [*out, " T1. dựng cây lỗi"]
-    out.append(
-        f" T1. tầng {len(tree.levels)} · bước của chuỗi {len(tree.chain_measures)} · cột chia "
-        f"{len(tree.groups_by)} · KPI lấy điểm cuối={'có' if tree.last_point else 'không'} · "
-        f"chọn theo câu trước {len(tree.picked_values)}"
-    )
-
-    # T2, T3: code viết SQL không, và nếu SQL code viết không qua kiểm thì hỏng ở bước nào
-    seen = {}
-    original = _ts_code.check_code_sql
-
-    def spy(spy_tree, coded):
-        result = original(spy_tree, coded)
-        seen["coded"], seen["result"] = coded, result
-        return result
-
-    _ts_code.check_code_sql = spy
-    try:
-        coded = _ts_code.code_sql(report, tree)
-    except Exception as error:  # noqa: BLE001 - ô kiểm: in loại lỗi, không dừng
-        _ts_code.check_code_sql = original
-        return [*out, f" T2. code lỗi khi viết SQL: {type(error).__name__}"]
-    finally:
-        _ts_code.check_code_sql = original
-    reasons = sorted({_ts_reason(note) for note in coded.notes})
-    out.append(
-        f" T2. SQL do {coded.status} viết · lý do: {reasons or 'không'} · hàm chưa có luật: "
-        f"{list(coded.unknown_functions) or 'không'}"
-    )
-    if "coded" in seen and not isinstance(seen["result"], SqlReading):
-        failed = seen["coded"]
-        as_coded = _ts_code.as_coded(tree, failed)
-        reading = read_sql_coded(failed.sql, _ts_code._allow_for(as_coded, failed))
-        if isinstance(reading, SqlReading):
-            unsplit = len(unsplit_columns(as_coded, reading))
-            out.append(
-                f" T3. bước kiểm hỏng: chia như ô thiếu {unsplit} cột (sql_split)"
-                if unsplit
-                else " T3. bước kiểm hỏng: không do chia cột (chặn vì có thông tin khách hàng)"
-            )
-        else:
-            codes = Counter(problem.check for problem in reading)
-            out.append(f" T3. bước kiểm hỏng: {dict(codes)}")
-
-    # T4: từng bước của chuỗi: SQL đọc bản đã cắt nhánh không, khối DAX đã cắt nhánh không
-    file_dax = {name.casefold(): m.dax for name, m in report.measures.items() if m.dax}
-    steps = []
-    for number, step in enumerate(tree.chain_measures, start=1):
-        sql_cut = "có" if step.sql_dax is not None else "không"
-        box_cut = "có" if step.query_dax != file_dax.get(step.name.casefold()) else "không"
-        steps.append(f"b{number}(SQL cắt {sql_cut}, DAX cắt {box_cut})")
-    held = [f for f in tree.unrelated_filters if f.table is not None and not _ts_code._is_idle_slicer(f)]
-    out.append(f" T4. chuỗi: {' '.join(steps) or 'không có bước'}")
-    out.append(
-        f"     lọc trên bảng không nối: {len(tree.unrelated_filters)} (có chọn giá trị {len(held)})"
-    )
-
-    # T5: khối DAX: đoạn nào sai cú pháp, còn bao nhiêu dòng // trong phần EVALUATE
-    box = dax_box(report, tree, {})
-    head, _, evaluate = box.text.partition("\nEVALUATE\n")
-    comments = Counter(
-        label
-        for line in evaluate.splitlines()
-        for start, label in _TS_COMMENT_KINDS
-        if line.strip().startswith(start)
-    )
-    out.append(
-        f" T5. khối DAX: {len(box.text.splitlines())} dòng · đủ={'có' if box.complete else 'không'}"
-        f" · dòng // trong EVALUATE (không kể dòng đếm cuối): {dict(comments) or 'không'}"
-    )
-    texts = _step_texts(report, tree)
-    lints = []
-    for number, step in enumerate(tree.chain_measures, start=1):
-        text = texts.get(step.name.casefold())
-        if step.table is None:
-            lints.append(f"b{number} không có bảng (chỉ dòng //)")
-        elif text is not None:
-            lints.append(f"b{number} {_ts_lint(text)}")
-    out.append(f"     từng MEASURE: {' · '.join(lints) or 'không có'}")
-    out.append(f"     phần EVALUATE: {_ts_lint('EVALUATE ' + evaluate)}")
-    stray = [
-        line
-        for line in head.splitlines()
-        if line.strip() and not line.lstrip().startswith(("//", "DEFINE", "MEASURE", "VAR"))
-        and not line.startswith("        ")
+def _df_lines(rows, summary):
+    formulas = summary["formulas"]
+    unreadable = summary["unreadable"]
+    places = " · ".join(f"{place} {formulas[place]}" for place in _DF_PLACES)
+    bad = sum(unreadable.values())
+    lines = [
+        f"D0. Báo cáo có model: {summary['reports']} · đọc được: {summary['read']}"
+        f" · model khác nhau: {summary['models']} (model dùng chung chỉ đếm một lần)",
+        f"D1. Công thức DAX: {sum(formulas.values())} ({places})",
+        f"D2. Công thức không tách được (không đếm): {bad}"
+        + (f" ({' · '.join(f'{p} {n}' for p, n in unreadable.items())})" if bad else ""),
+        f"D3. Số hàm khác nhau: {len(rows)} · tổng lượt gọi: {sum(r['luot_dung'] for r in rows)}",
+        "D4. Hạng. Hàm — lượt dùng · số công thức · số báo cáo · theo nơi · code đọc được",
     ]
-    out.append(f"     dòng lạ trước EVALUATE: {len(stray)}")
-
-    # T6: vì sao lọc thành dòng // (chỗ code dừng: tên hàm và số dòng trong dax_query.py)
-    stops = _ts_filter_stops(report, tree)
-    out.append(f" T6. lọc thành dòng //: {sum(1 for line in stops if line.startswith('['))}")
-    out.extend(f"     {line}" for line in stops)
-
-    # T7: code đọc được từng bước không: bản gốc, bản SQL cắt nhánh, bản khối DAX cắt nhánh
-    out.append(" T7. code đọc từng bước:")
-    for number, step in enumerate(tree.chain_measures, start=1):
-        original = file_dax.get(step.name.casefold())
-        parts = [f"gốc {_ts_parse(original)}"]
-        if step.sql_dax is not None:
-            parts.append(f"SQL cắt {_ts_parse(step.sql_dax)}")
-        box_text = texts.get(step.name.casefold())
-        if box_text is not None and box_text != original:
-            parts.append(f"DAX cắt {_ts_parse(box_text)}")
-        out.append(f"     b{number}: " + " | ".join(parts))
-    return out
+    for row in rows:
+        where = ", ".join(
+            f"{place} {row[_DF_PLACE_COLUMNS[place]]}"
+            for place in _DF_PLACES
+            if row[_DF_PLACE_COLUMNS[place]]
+        )
+        lines.append(
+            f"    {row['hang']}. {row['ham']} — {row['luot_dung']} · {row['so_cong_thuc']}"
+            f" · {row['so_bao_cao']} · {where} · {row['code_doc_duoc'] or '-'}"
+        )
+    return lines
 
 
-_ts_config = load_agent_config()
-_ts_formulas = _ts_latest(why_rows)
-print(f"T0. Câu trả lời mới nhất có {len(_ts_formulas)} chỉ tiêu")
-for _ts_position, _ts_formula in enumerate(_ts_formulas, start=1):
-    print("\n".join(_ts_number(_ts_position, _ts_formula, _ts_config.formula_tree_max_tokens)))
+
+# ================================================================ phần P: Power Query (M)
+
+# Tên hàm thư viện Power Query của Microsoft: in được. Tên khác (hàm báo cáo tự viết) in "(hàm khác)".
+_PQ_MICROSOFT = (
+    "Table.", "List.", "Record.", "Json.", "Binary.", "BinaryFormat.", "Text.", "Number.",
+    "Date.", "DateTime.", "DateTimeZone.", "Time.", "Duration.", "Logical.", "Value.",
+    "Expression.", "Function.", "Splitter.", "Combiner.", "Replacer.", "Comparer.", "Lines.",
+    "Character.", "Byte.", "Int64.", "Int32.", "Int16.", "Int8.", "Decimal.", "Double.",
+    "Single.", "Currency.", "Percentage.", "Uri.", "Excel.", "Csv.", "Sql.", "Web.", "File.",
+    "Folder.", "SharePoint.", "Odbc.", "OleDb.", "OData.", "Databricks.", "AnalysisServices.",
+    "PowerBI.", "PowerPlatform.", "Dataflows.", "Cube.", "Xml.", "Access.", "Oracle.",
+)  # fmt: skip
+_PQ_HASH = frozenset(
+    {"#table", "#date", "#datetime", "#datetimezone", "#duration", "#time", "#binary", "#shared"}
+)
+_PQ_OTHER = "(hàm khác)"
+# Từ khóa của M đứng trước "(" mà không phải gọi hàm
+_PQ_M_WORDS = frozenset({
+    "each", "if", "then", "else", "and", "or", "not", "try", "otherwise", "error", "let", "in",
+    "type", "meta", "as", "is", "table", "list", "record", "function", "nullable", "optional",
+})  # fmt: skip
+_PQ_STRING = re.compile(r'"(?:[^"]|"")*"')  # chữ trong ngoặc kép (cả tên #"..."): bỏ trước khi tìm hàm
+_PQ_CALL = re.compile(r"(#?[A-Za-z][A-Za-z0-9]*(?:\.[A-Za-z0-9]+)*)\s*\(")
+_PQ_CHAIN_STOPS = {  # mquery.ChainStop: từ cố định của code
+    "m_unreadable": "M không đọc được",
+    "not_a_chain": "không phải chuỗi bước",
+    "merge": "có bước ghép bảng",
+    "cycle": "query gọi vòng",
+    "missing_query": "gọi query không có",
+}
+_PQ_STOP_REASONS = {
+    "function": "hàm code chưa chạy",
+    "expression": "biểu thức hoặc tham số ngoài luật",
+}
+_PQ_TOP_INNER = 8  # mỗi bước dừng in nhiều nhất ngần này hàm bên trong
+
+
+def _pq_name(name):
+    if name and (name in _PQ_HASH or name.startswith(_PQ_MICROSOFT)):
+        return name
+    return _PQ_OTHER
+
+
+def _pq_inner(text, own):
+    """Các hàm M gọi bên trong một bước, trừ hàm của chính bước (mỗi tên một lần)."""
+    bare = _PQ_STRING.sub('""', text)
+    names = {
+        _pq_name(m.group(1)) for m in _PQ_CALL.finditer(bare) if m.group(1) not in _PQ_M_WORDS
+    }
+    names.discard(_pq_name(own))
+    return names
+
+
+def _pq_first_stop(rows, steps):
+    """Như ``inline_steps.run_steps``, chạy từng bước để biết bước đầu tiên code không chạy được.
+    Trả: "no_run" (không cần chạy bước nào), "ran" (chạy hết), hoặc (lý do, bước | None)."""
+    last = max(
+        (at for at, step in enumerate(steps) if step.kind in pq_ist._LAST_STEP_KINDS), default=-1
+    )
+    if last < 0:
+        return "no_run"
+    try:
+        cells = [[pq_ist._value(cell) for cell in row] for row in rows.rows]
+    except pq_ist._Unsupported:
+        return ("cell", None)
+    grid = pq_ist._Grid(rows.columns, cells, pq_ist._own_origins(rows))
+    for step in steps[: last + 1]:
+        handler = pq_ist._HANDLERS.get(step.function)
+        if handler is None:
+            return ("function", step)
+        try:
+            grid = handler(grid, step, pq_ist._call_args(step.text))
+        except pq_ist._Unsupported:
+            return ("expression", step)
+    try:
+        pq_ist._table(grid)
+    except pq_ist._Unsupported:
+        return ("result", None)
+    return "ran"
+
+
+def _pq_model_key(model):
+    digest = hashlib.sha256()
+    for table in sorted(model.tables, key=lambda t: t.name):
+        if table.m_expression:
+            digest.update(table.name.encode())
+            digest.update(b"\0")
+            digest.update(table.m_expression.encode())
+            digest.update(b"\1")
+    return digest.hexdigest()
+
+
+def _pq_count(reads):
+    pairs = [item for item in reads if not isinstance(item.read, PbipReadError)]
+    tables = Counter()  # "gõ tay" / "nguồn khác"
+    chain_stops = Counter()
+    errors = Counter()  # lỗi khi đọc một bảng: tên lỗi của Python, không có giá trị
+    steps = Counter()
+    sql_ok = Counter()  # bước code viết SQL được (không phải "other")
+    needs_model = Counter()  # bước "other": code không viết SQL, pipeline nhờ model
+    in_typed = Counter()
+    typed_outcome = Counter()
+    typed_stops = Counter()  # (hàm của bước dừng, lý do)
+    inner = defaultdict(Counter)  # (hàm, lý do) -> hàm bên trong
+    mismatch = 0
+    seen = set()
+    for item in pairs:
+        _report, model = item.read
+        key = _pq_model_key(model)
+        if key in seen:
+            continue
+        seen.add(key)
+        queries = model_queries(model)
+        for table in model.tables:
+            m = table.m_expression
+            if not m:
+                continue
+            others = {name: text for name, text in queries.items() if name != table.name}
+            # Ô đo là chỗ cuối: một bảng lỗi chỉ đếm tên lỗi rồi đo tiếp, không dừng cả ô.
+            try:
+                trace = pq_mq.trace_m(m, others)
+                typed = trace.kind == "external" and trace.source_type == "inline_table"
+                group = "gõ tay" if typed else "nguồn khác"
+                tables[group] += 1
+                chain = pq_mq.read_steps(m, others)
+                if chain.stop is not None:
+                    chain_stops[(group, chain.stop)] += 1
+                    continue
+                marked = pq_ts.mark_untranslated(chain.steps)
+                for step in marked:
+                    name = _pq_name(step.function)
+                    steps[name] += 1
+                    if step.kind == "other":
+                        needs_model[name] += 1
+                    else:
+                        sql_ok[name] += 1
+                    if typed:
+                        in_typed[name] += 1
+                if not typed:
+                    continue
+                rows = pq_mq.read_inline(
+                    m, others, max_rows=pq_ts.MAX_INLINE_ROWS, max_bytes=pq_ts.MAX_INLINE_BYTES
+                )
+                if not isinstance(rows, pq_mq.InlineTable):
+                    typed_outcome["không đọc được dòng"] += 1
+                    continue
+                outcome = _pq_first_stop(rows, marked)
+                if (pq_ist.run_steps(rows, marked) is None) != isinstance(outcome, tuple):
+                    mismatch += 1
+                if outcome == "no_run":
+                    typed_outcome["không cần chạy bước"] += 1
+                elif outcome == "ran":
+                    typed_outcome["code chạy hết bước"] += 1
+                else:
+                    typed_outcome["code dừng ở một bước"] += 1
+                    reason, step = outcome
+                    if step is None:
+                        typed_stops[("(cả bảng)", reason)] += 1
+                    else:
+                        at = (_pq_name(step.function), reason)
+                        typed_stops[at] += 1
+                        inner[at].update(_pq_inner(step.text, step.function))
+            except Exception as exc:  # noqa: BLE001 - ô đo: đếm tên lỗi, đo tiếp
+                errors[type(exc).__name__] += 1
+    rows = []
+    for rank, (name, count) in enumerate(steps.most_common(), start=1):
+        rows.append({
+            "hang": rank,
+            "ham_m": name,
+            "so_buoc": count,
+            "code_viet_sql": sql_ok[name],
+            "can_model": needs_model[name],
+            "o_bang_go_tay": in_typed[name],
+            "code_chay_tren_dong": (
+                "" if name == _PQ_OTHER else ("có" if name in pq_ist._HANDLERS else "chưa")
+            ),
+        })  # fmt: skip
+    summary = {
+        "models": len(seen),
+        "tables": tables,
+        "chain_stops": chain_stops,
+        "errors": errors,
+        "typed_outcome": typed_outcome,
+        "typed_stops": typed_stops,
+        "inner": inner,
+        "mismatch": mismatch,
+    }
+    return rows, summary
+
+
+def _pq_join(counter):
+    return " · ".join(f"{name} {count}" for name, count in counter.most_common()) or "0"
+
+
+def _pq_lines(rows, summary):
+    tables = summary["tables"]
+    stops = summary["chain_stops"]
+    outcome = summary["typed_outcome"]
+    stop_words = Counter()
+    for (group, code), count in stops.items():
+        stop_words[f"{group}: {_PQ_CHAIN_STOPS.get(code, code)}"] += count
+    lines = [
+        f"P0. Bảng có Power Query: {sum(tables.values())} (gõ tay {tables['gõ tay']}"
+        f" · nguồn khác {tables['nguồn khác']}) · model khác nhau: {summary['models']}",
+        f"P1. Bảng code không đọc được chuỗi bước: {sum(stops.values())}"
+        + (f" ({_pq_join(stop_words)})" if stops else "")
+        + f" · lỗi khi đo: {_pq_join(summary['errors'])}",
+        f"P2. Số hàm M khác nhau ở các bước: {len(rows)}"
+        f" · tổng bước: {sum(r['so_buoc'] for r in rows)}",
+        "P3. Hạng. Hàm M — số bước · code viết SQL được · cần model · ở bảng gõ tay"
+        " · code chạy trên dòng gõ tay",
+    ]
+    for row in rows:
+        lines.append(
+            f"    {row['hang']}. {row['ham_m']} — {row['so_buoc']} · {row['code_viet_sql']}"
+            f" · {row['can_model']} · {row['o_bang_go_tay']} · {row['code_chay_tren_dong'] or '-'}"
+        )
+    lines.append(
+        f"P4. Bảng gõ tay đọc được chuỗi bước: {sum(outcome.values())} ({_pq_join(outcome)})"
+        + (f" · lệch với code: {summary['mismatch']}" if summary["mismatch"] else "")
+    )
+    lines.append("P5. Bảng gõ tay code dừng — hàm của bước dừng · lý do · số bảng · hàm bên trong")
+    words = {**_PQ_STOP_REASONS, "cell": "ô gõ tay ngoài luật", "result": "kết quả ngoài luật"}
+    for (name, reason), count in summary["typed_stops"].most_common():
+        used = summary["inner"].get((name, reason))
+        inside = (
+            " · " + ", ".join(f"{n} {c}" for n, c in used.most_common(_PQ_TOP_INNER))
+            if used
+            else ""
+        )
+        lines.append(f"    {name} · {words.get(reason, reason)} · {count}{inside}")
+    if not summary["typed_stops"]:
+        lines.append("    (không có)")
+    return lines
+
+
+# ================================================================ chạy
+
+_df_config = load_ingestion_config(dict(os.environ))
+with tempfile.TemporaryDirectory(prefix="reportez-coverage-") as _df_work:
+    _df_found = report_steps.find_projects(_df_config, Path(_df_work))
+    _df_reads = list(report_steps.read_matched(_df_found.match))
+_df_rows, _df_summary = _df_count(_df_reads)
+_pq_rows, _pq_summary = _pq_count(_df_reads)
+print("\n".join(_df_lines(_df_rows, _df_summary)))
+print()
+print("\n".join(_pq_lines(_pq_rows, _pq_summary)))
+import pandas as pd
+
+# Bảng để tải về: nút tải ở góc bảng (CSV hoặc Excel). Bảng 1: hàm DAX; bảng 2: hàm M.
+if _df_rows:
+    display(spark.createDataFrame(pd.DataFrame(_df_rows)))  # display, spark: Databricks có sẵn
+if _pq_rows:
+    display(spark.createDataFrame(pd.DataFrame(_pq_rows)))
