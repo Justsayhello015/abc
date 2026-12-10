@@ -1,0 +1,78 @@
+let
+    cases = {
+        {"a01", "1.5", Int64.Type, null},
+        {"a02", "2.5", Int64.Type, null},
+        {"a03", "-2.5", Int64.Type, null},
+        {"a04", "3.5", Int64.Type, null},
+        {"a05", "1,234.5", type number, "en-US"},
+        {"a06", "1.234,5", type number, "vi-VN"},
+        {"a07", "1.234,5", type number, null},
+        {"a08", "1,234.5", type number, null},
+        {"a09", "12%", Percentage.Type, null},
+        {"a10", "0.12", Percentage.Type, null},
+        {"a11", "1.23456789", Currency.Type, null},
+        {"a12", "2.00005", Currency.Type, null},
+        {"a13", "abc", type number, null},
+        {"a14", "", type number, null},
+        {"a15", null, type number, null},
+        {"a16", " 12 ", type number, null},
+        {"a17", "1e3", type number, null},
+        {"a18", "(12)", type number, null},
+        {"a19", "31/12/2026", type date, "vi-VN"},
+        {"a20", "12/31/2026", type date, "en-US"},
+        {"a21", "2026-12-31", type date, null},
+        {"a22", "31/12/2026", type date, null},
+        {"a23", "12/31/2026", type date, null},
+        {"a24", "2026-12-31 13:05:07", type datetime, null},
+        {"a25", "2026-12-31", type datetime, null},
+        {"a26", "2026-12-31 13:05:07", type date, null},
+        {"a27", "13:05", type time, null},
+        {"a28", "1:02:03", type duration, null},
+        {"a29", "TRUE", type logical, null},
+        {"a30", "false", type logical, null},
+        {"a31", "1", type logical, null},
+        {"a32", "yes", type logical, null},
+        {"a33", "45000", type date, null},
+        {"a34", "2026-12-31T13:05:07+07:00", type datetimezone, null},
+        {"a35", "12", type text, null},
+        {"a36", "12", type any, null},
+        {"a37", "1.5", Int32.Type, null},
+        {"a38", "1.5", Int8.Type, null},
+        {"a39", "300", Int8.Type, null},
+        {"a40", "1.5", Single.Type, null},
+        {"a41", "1.5", Decimal.Type, null},
+        {"a42", "1,5", type number, "vi-VN"},
+        {"a43", "1,5", type number, "de-DE"},
+        {"a44", "Thg 1 2026", type date, "vi-VN"},
+        {"a45", "Jan 2026", type date, "en-US"},
+        {"a46", "5/1/2026", type date, "vi-VN"},
+        {"a47", "5/1/2026", type date, "en-US"}
+    },
+    run = (c as list) as list =>
+        let
+            t = #table({"v"}, {{c{1}}}),
+            changed =
+                if c{3} = null then Table.TransformColumnTypes(t, {{"v", c{2}}})
+                else Table.TransformColumnTypes(t, {{"v", c{2}}}, c{3}),
+            got = try changed{0}[v],
+            value = got[Value],
+            kind =
+                if value is number then "number"
+                else if value is datetimezone then "datetimezone"
+                else if value is datetime then "datetime"
+                else if value is date then "date"
+                else if value is time then "time"
+                else if value is duration then "duration"
+                else if value is logical then "logical"
+                else if value is text then "text"
+                else "other"
+        in
+            if got[HasError] then {"LOI: " & got[Error][Message], ""}
+            else if value = null then {"null", ""}
+            else {Text.From(value, "en-US"), kind},
+    out = #table(
+        {"ca", "vao", "vung", "kq", "kieu"},
+        List.Transform(cases, each {_{0}, _{1}, _{3}} & run(_))
+    )
+in
+    out
