@@ -1,0 +1,45 @@
+// Khối 6 (giai đoạn 2): các ca có thể bị Power BI chặn vì kiểu dữ liệu; báo lỗi thì gửi câu lỗi
+DEFINE
+TABLE ProbeT = SELECTCOLUMNS(
+    {("a", 1, "x", TRUE(), DATE(2026, 1, 1)),
+     ("a", 1, "x", TRUE(), DATE(2026, 1, 1)),
+     ("a", 3, BLANK(), FALSE(), DATE(2026, 1, 3)),
+     ("b", BLANK(), "y", BLANK(), BLANK()),
+     ("b", 4, "", TRUE(), DATE(2026, 1, 2)),
+     ("c", 4, "x", FALSE(), DATE(2026, 1, 5))},
+    "k", [Value1], "n", [Value2], "t", [Value3], "b", [Value4], "d", [Value5])
+EVALUATE UNION(
+ROW("ca","r01","kq",IFERROR(VAR v=CONCATENATEX(UNION({1}, {"a"}), [Value] & "", ",", [Value] & "", ASC) RETURN IF(ISBLANK(v),"TRONG",v&""),"LOI")),
+ROW("ca","r02","kq",IFERROR(VAR v=CONTAINS({1, 2}, [Value], "2") RETURN IF(ISBLANK(v),"TRONG",v&""),"LOI")),
+ROW("ca","r03","kq",IFERROR(VAR v="2" IN {2} RETURN IF(ISBLANK(v),"TRONG",v&""),"LOI")),
+ROW("ca","r04","kq",IFERROR(VAR v=BLANK() IN {0} RETURN IF(ISBLANK(v),"TRONG",v&""),"LOI")),
+ROW("ca","r05","kq",IFERROR(VAR v=0 IN {BLANK()} RETURN IF(ISBLANK(v),"TRONG",v&""),"LOI")),
+ROW("ca","r06","kq",IFERROR(VAR v=CONTAINSROW({"a"}, "A") RETURN IF(ISBLANK(v),"TRONG",v&""),"LOI")),
+ROW("ca","r07","kq",IFERROR(VAR v="A" IN {"a"} RETURN IF(ISBLANK(v),"TRONG",v&""),"LOI")),
+ROW("ca","r08","kq",IFERROR(VAR v=CONTAINS({0}, [Value], BLANK()) RETURN IF(ISBLANK(v),"TRONG",v&""),"LOI")),
+ROW("ca","r09","kq",IFERROR(VAR v=COUNTROWS(DATATABLE("n", INTEGER, "t", STRING, {{1, BLANK()}, {2, "b"}})) RETURN IF(ISBLANK(v),"TRONG",v&""),"LOI")),
+ROW("ca","r10","kq",IFERROR(VAR v=CONCATENATEX(GROUPBY({("a", 1), ("a", 2), ("b", 5)}, [Value1], "s", SUMX(CURRENTGROUP(), [Value2])), [Value1] & ":" & [s], ",", [Value1], ASC) RETURN IF(ISBLANK(v),"TRONG",v&""),"LOI")),
+ROW("ca","r11","kq",IFERROR(VAR v=CONCATENATEX(SUMMARIZE({("a", 1), ("a", 2), ("b", 5)}, [Value1]), [Value1], ",", [Value1], ASC) RETURN IF(ISBLANK(v),"TRONG",v&""),"LOI")),
+ROW("ca","r12","kq",IFERROR(VAR v=AVERAGEX({"a", "b"}, [Value]) RETURN IF(ISBLANK(v),"TRONG",v&""),"LOI")),
+ROW("ca","r13","kq",IFERROR(VAR v=SUMX({"1", "2"}, [Value]) RETURN IF(ISBLANK(v),"TRONG",v&""),"LOI")),
+ROW("ca","r14","kq",IFERROR(VAR v=MINX({TRUE(), FALSE()}, [Value]) RETURN IF(ISBLANK(v),"TRONG",v&""),"LOI")),
+ROW("ca","r15","kq",IFERROR(VAR v=CONCATENATEX({1, 2}, [Value]) RETURN IF(ISBLANK(v),"TRONG",v&""),"LOI")),
+ROW("ca","r16","kq",IFERROR(VAR v=PRODUCTX({"2", "3"}, [Value]) RETURN IF(ISBLANK(v),"TRONG",v&""),"LOI")),
+ROW("ca","r17","kq",IFERROR(VAR v=COUNTX({TRUE(), FALSE(), BLANK()}, [Value]) RETURN IF(ISBLANK(v),"TRONG",v&""),"LOI")),
+ROW("ca","r18","kq",IFERROR(VAR v=COUNTAX({TRUE(), FALSE(), BLANK()}, [Value]) RETURN IF(ISBLANK(v),"TRONG",v&""),"LOI")),
+ROW("ca","r19","kq",IFERROR(VAR v=MAXX({DATE(2026, 1, 1), BLANK()}, [Value]) RETURN IF(ISBLANK(v),"TRONG",v&""),"LOI")),
+ROW("ca","r20","kq",IFERROR(VAR v=SUMX(SELECTCOLUMNS({("a", 1), ("b", 2)}, "k", [Value1], "v", [Value2]), [v] * ([k] = "a")) RETURN IF(ISBLANK(v),"TRONG",v&""),"LOI")),
+ROW("ca","r21","kq",IFERROR(VAR v=COUNTROWS(DISTINCT({TRUE(), 1})) RETURN IF(ISBLANK(v),"TRONG",v&""),"LOI")),
+ROW("ca","r22","kq",IFERROR(VAR v=MAXX({1, "a"}, [Value]) RETURN IF(ISBLANK(v),"TRONG",v&""),"LOI")),
+ROW("ca","r23","kq",IFERROR(VAR v=1 IN {"1"} RETURN IF(ISBLANK(v),"TRONG",v&""),"LOI")),
+ROW("ca","r24","kq",IFERROR(VAR v=CONTAINSROW({DATE(2026, 1, 1)}, "2026-01-01") RETURN IF(ISBLANK(v),"TRONG",v&""),"LOI")),
+ROW("ca","r25","kq",IFERROR(VAR v=CONVERT("1/2/2026", DATETIME) RETURN IF(ISBLANK(v),"TRONG",v&""),"LOI")),
+ROW("ca","r26","kq",IFERROR(VAR v=RANKX({"b", "a", "c"}, [Value], "B") RETURN IF(ISBLANK(v),"TRONG",v&""),"LOI")),
+ROW("ca","r27","kq",IFERROR(VAR v=COUNTROWS(FILTER(DATATABLE("b", BOOLEAN, {{TRUE}, {FALSE}}), [b])) RETURN IF(ISBLANK(v),"TRONG",v&""),"LOI")),
+ROW("ca","r28","kq",IFERROR(VAR v=SUMX(DATATABLE("i", INTEGER, {{1.6}}), [i]) RETURN IF(ISBLANK(v),"TRONG",v&""),"LOI")),
+ROW("ca","r29","kq",IFERROR(VAR v=NORM.S.DIST("1", TRUE()) RETURN IF(ISBLANK(v),"TRONG",v&""),"LOI")),
+ROW("ca","r30","kq",IFERROR(VAR v=COUNTROWS(NATURALINNERJOIN(SUMMARIZE(ProbeT, ProbeT[k]), SUMMARIZE(FILTER(ProbeT, ProbeT[n] > 3), ProbeT[k], ProbeT[t]))) RETURN IF(ISBLANK(v),"TRONG",v&""),"LOI")),
+ROW("ca","r31","kq",IFERROR(VAR v=COUNTROWS(NATURALLEFTOUTERJOIN(SUMMARIZE(ProbeT, ProbeT[k]), SUMMARIZE(FILTER(ProbeT, ProbeT[n] > 3), ProbeT[k], ProbeT[t]))) RETURN IF(ISBLANK(v),"TRONG",v&""),"LOI")),
+ROW("ca","r32","kq",IFERROR(VAR v=CONCATENATEX(SUBSTITUTEWITHINDEX(SUMMARIZE(ProbeT, ProbeT[k], ProbeT[t]), "i", SUMMARIZE(ProbeT, ProbeT[k]), ProbeT[k], ASC), [i] & "", ",", [i], ASC) RETURN IF(ISBLANK(v),"TRONG",v&""),"LOI"))
+)
+ORDER BY [ca]
