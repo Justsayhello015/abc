@@ -1,0 +1,329 @@
+# Vì sao code dừng ở "R10 cột chưa viết được": cột nào gây ra, công thức cột đó có hình gì.
+# Dán vào một ô mới NGAY SAU ô 7 của agent_chat, chạy ô 7 trước (ô này dùng why_rows,
+# _why_search, _formula_report và DIVISIONS của ô 7).
+# Không gọi model, không ghi gì, không chạy SQL. Chỉ in mã, số, tên hàm của Microsoft và từ cố định
+# (không tên báo cáo, bảng, cột, chỉ tiêu; không giá trị): chụp gửi được.
+# In hai phần:
+#   A: từng chỉ tiêu của câu trả lời mới nhất: mọi chỗ làm code dừng. Gặp một cột không viết được
+#      thì ô này giả như cột đó đã viết xong rồi đi tiếp, nên một lần chạy thấy hết các chỗ dừng;
+#   B: mọi cột tính thêm của mọi báo cáo: code viết được bao nhiêu, còn lại vướng gì.
+# Bản 2026-12-15.
+import re
+import traceback
+from collections import Counter
+from types import SimpleNamespace
+
+import chatbot.formula.code_sql as _rt_code
+import chatbot.formula.dax_expr as _rt_dx
+from chatbot.agent.history import parse_reply_meta
+from chatbot.config import load_agent_config
+from chatbot.formula.locate import FormulaTarget
+from chatbot.formula.stop_reasons import STOP_REASONS, stop_reason
+from chatbot.formula.tree import build_tree
+from chatbot.ingestion.powerbi.dax import DaxError, tokenize
+from chatbot.knowledge import AllowedDivisions
+
+_RT_WORDS = frozenset({"VAR", "RETURN", "TRUE", "FALSE", "IN", "NOT", "ASC", "DESC", "BLANK"})
+_RT_SHAPE_TOKENS = 60  # hình công thức dài hơn thì cắt, thêm dấu …
+_RT_TOP = 25  # phần B in mấy hình công thức hay gặp nhất
+_RT_CODE = re.compile(r"[a-z_]{1,40}")
+_RT_M_FUNCTION = re.compile(r"(?:Table|List|Text|Number|Date|DateTime|Record|Value|Splitter)\.\w+")
+_RT_NO_NAME = re.compile(r"^Cột .+ chưa có tên SQL\.$")
+_RT_NO_CALC = re.compile(r"^Cột tính .+ chưa viết được\.$")
+_RT_SELF = re.compile(r"^Cột tính .+ gọi lại chính nó\.$")
+_RT_SPLIT = re.compile(r"^Cột chia .+ chưa viết được\.$")
+
+
+def _rt_mask(token):
+    if token.kind == "name":
+        upper = token.name.upper()
+        return upper if upper in _RT_WORDS or upper in _rt_dx.DAX_FUNCTION_NAMES else "x"
+    if token.kind == "ref":
+        return "T[c]" if token.table else "[c]"
+    return {"table": "'T'", "string": '"…"', "number": "n"}.get(token.kind, token.name)
+
+
+def _rt_shape(dax):
+    """Công thức với mọi tên bảng, cột, biến, chữ và số thay bằng ký hiệu."""
+    try:
+        tokens = tokenize(dax or "")
+    except DaxError:
+        return "(không tách được từ)"
+    if not tokens:
+        return "(trống)"
+    text = " ".join(_rt_mask(t) for t in tokens[:_RT_SHAPE_TOKENS])
+    return text + (" …" if len(tokens) > _RT_SHAPE_TOKENS else "")
+
+
+def _rt_code_word(value):
+    return value if value and _RT_CODE.fullmatch(str(value)) else ("không" if not value else "khác")
+
+
+def _rt_note(error):
+    """Câu cố định của code thành mã; không in câu vì câu có tên bảng, cột."""
+    if error.function is not None:
+        known = error.function in _rt_dx.DAX_FUNCTION_NAMES
+        return f"hàm {error.function if known else 'khác'}"
+    if error.note == "Công thức DAX chưa đọc được.":
+        return "không đọc được công thức"
+    for pattern, label in (
+        (_RT_NO_NAME, "R10 cột chưa có tên SQL"),
+        (_RT_NO_CALC, "R10 cột tính chưa viết được"),
+        (_RT_SELF, "R10 cột tính gọi lại chính nó"),
+        (_RT_SPLIT, "R10 cột chia chưa đọc được"),
+    ):
+        if pattern.search(error.note):
+            return label
+    code = stop_reason(error.note)
+    return f"{code} {STOP_REASONS.get(code, '')}".strip()
+
+
+def _rt_table(report, table):
+    """Bảng này trong bản publish: chỉ mã cố định."""
+    entry = {t.casefold(): e for t, e in report.table_sql.items()}.get(table.casefold())
+    source = {t.casefold(): s for t, s in report.sources.items()}.get(table.casefold())
+    origin = "không có nguồn" if source is None else f"{source.kind}/{source.source_type or '-'}"
+    if entry is None:
+        return f"nguồn {origin} · không có SQL trong bản publish"
+    steps = [
+        s.function if _RT_M_FUNCTION.fullmatch(s.function or "") else "khác"
+        for s in report.scope.power_query_transforms
+        if s.table.casefold() == table.casefold()
+    ]
+    filters = sum(
+        1 for s in report.scope.power_query_filters if s.table.casefold() == table.casefold()
+    )
+    return (
+        f"nguồn {origin} · mức {entry.level} · dừng {_rt_code_word(entry.stop)}"
+        f" · chi tiết {_rt_code_word(entry.stop_detail)} · loại {_rt_code_word(entry.supply_kind)}"
+        f" · do {_rt_code_word(entry.generated_by)} viết · hàm DAX {entry.dax_function or 'không'}"
+        f" · ghi chú {[_rt_code_word(n) for n in entry.check_notes]}"
+        f" · bước chưa tính {steps or 'không'} · bước lọc {filters}"
+    )
+
+
+def _rt_column(report, key):
+    entry = report.column_names.get(key)
+    if entry is None:
+        similar = any(
+            (t.casefold(), c.casefold()) == (key[0].casefold(), key[1].casefold())
+            for t, c in report.column_names
+        )
+        return "không có trong bản publish" + (" (có cột chỉ khác hoa thường)" if similar else "")
+    return (
+        f"có trong bản publish · kiểu {entry.data_type or 'trống'} · gốc "
+        f"{_rt_code_word(entry.origin)} · lý do {_rt_code_word(entry.reason)}"
+    )
+
+
+class _RtWatch:
+    """Ghi chỗ code dừng khi viết một cột; ``go_on`` thì giả như cột đó đã viết xong rồi đi tiếp."""
+
+    def __init__(self, go_on):
+        self.go_on = go_on
+        self.inner = None  # chỗ hỏng đầu tiên (sâu nhất) bên trong cột đang viết
+        self.calc = {}  # cột tính -> (mã lý do, dạng DAX, đường đi)
+        self.no_name = {}  # cột không có tên SQL -> đường đi
+        self.depth = 0
+
+    def __enter__(self):
+        writer = _rt_code._Writer
+        self.kept = (writer._raw_calc, writer._raw_value, writer._sql_name, _rt_code.dx.read_dax)
+        raw_calc, raw_value, sql_name, read_dax = self.kept
+        watch = self
+
+        def path():
+            names = [f.name for f in traceback.extract_stack() if f.filename == _rt_code.__file__]
+            return " > ".join(dict.fromkeys(names))[-160:]
+
+        def new_raw_calc(writer_, key):
+            if watch.depth == 0:
+                watch.inner = None
+            watch.depth += 1
+            try:
+                return raw_calc(writer_, key)
+            except _rt_code.CodeSqlUnsupported as error:
+                inner = watch.inner or (_rt_note(error), "?")
+                watch.calc.setdefault(key, (*inner, path()))
+                if not watch.go_on or watch.depth > 1:
+                    raise
+                kind = _rt_code._kind_of_type(writer_.formula.calculated_columns[key].data_type)
+                value = {"num": "0", "date": "DATE '2026-01-01'", "bool": "TRUE"}.get(kind, "'x'")
+                writer_.raw[key] = _rt_code._RawCalc(value, kind, ())
+                return writer_.raw[key]
+            finally:
+                watch.depth -= 1
+
+        def new_raw_value(writer_, node, table, joins):
+            try:
+                return raw_value(writer_, node, table, joins)
+            except _rt_code.CodeSqlUnsupported as error:
+                if watch.inner is None:
+                    watch.inner = (_rt_note(error), type(node).__name__)
+                raise
+
+        def new_sql_name(writer_, key):
+            try:
+                return sql_name(writer_, key)
+            except _rt_code.CodeSqlUnsupported:
+                watch.no_name.setdefault(key, path())
+                if not watch.go_on or watch.depth > 0:
+                    raise
+                return key[1]
+
+        def new_read_dax(*args, **kwargs):
+            try:
+                return read_dax(*args, **kwargs)
+            except _rt_code.CodeSqlUnsupported as error:
+                if watch.depth > 0 and watch.inner is None:
+                    watch.inner = (_rt_note(error), "lúc đọc")
+                raise
+
+        writer._raw_calc, writer._raw_value = new_raw_calc, new_raw_value
+        writer._sql_name, _rt_code.dx.read_dax = new_sql_name, new_read_dax
+        return self
+
+    def __exit__(self, *_):
+        writer = _rt_code._Writer
+        (writer._raw_calc, writer._raw_value, writer._sql_name, _rt_code.dx.read_dax) = self.kept
+
+
+def _rt_codes(coded):
+    labels = [
+        _rt_note(SimpleNamespace(function=None, note=note)) for note in dict.fromkeys(coded.notes)
+    ]
+    known = [f if f in _rt_dx.DAX_FUNCTION_NAMES else "khác" for f in coded.unknown_functions]
+    return f"{labels or 'không'} · hàm {known or 'không'}"
+
+
+def _rt_latest(rows):
+    answers = sorted(
+        (row for row in rows if row.get("role") == "assistant"),
+        key=lambda row: str(row.get("sent_at")),
+        reverse=True,
+    )
+    for row in answers:
+        meta = parse_reply_meta(row.get("reply_meta"))
+        if meta is None:
+            continue
+        formulas = [meta.formula] if meta.formula is not None else []
+        formulas += [number.formula for number in meta.numbers]
+        if formulas:
+            return formulas
+    return []
+
+
+def _rt_number(position, formula, max_tokens):
+    out = [f"Số {position}:"]
+    report = _formula_report(formula.report_id)
+    if report is None:
+        return [*out, " A1. báo cáo không nằm trong quyền xem đang đặt"]
+    target = FormulaTarget(
+        report_id=formula.report_id,
+        measure_name=formula.measure_name,
+        calc_item=formula.calc_item,
+        page_id=formula.page_id,
+        visual_id=formula.visual_id,
+        chart_choices=(),
+        found_by="history",
+        image_text=None,
+    )
+    try:
+        tree = build_tree(
+            report,
+            target,
+            question=formula.branch_value or "",
+            image_text=None,
+            max_tokens=max_tokens,
+            picked=formula.picked_values,
+        )
+    except ValueError:
+        return [*out, " A1. dựng cây lỗi"]
+    out.append(
+        f" A1. tầng {len(tree.levels)} · cột chia {len(tree.groups_by)} · ngôn ngữ model "
+        f"{'có' if report.culture else 'không'} · ngôn ngữ Power Query "
+        f"{'có' if report.source_query_culture else 'không'}"
+    )
+    out.append(f" A2. code dừng vì: {_rt_codes(_rt_code.code_sql(report, tree))}")
+    with _RtWatch(go_on=True) as watch:
+        try:
+            after = _rt_code.code_sql(report, tree)
+        except Exception as error:  # noqa: BLE001 - ô kiểm: in loại lỗi, không dừng
+            after = None
+            failed = type(error).__name__
+    out.append(f" A3. cột tính chưa viết được: {len(watch.calc)}")
+    for number, (key, (why, node, path)) in enumerate(watch.calc.items(), start=1):
+        column = report.calculated_columns[key]
+        out.append(f"     cột {number}: vướng {why} · ở dạng {node} · kiểu {column.data_type or 'trống'}")
+        out.append(f"       công thức: {_rt_shape(column.dax)}")
+        out.append(f"       bảng: {_rt_table(report, key[0])}")
+        out.append(f"       đường đi: {path}")
+    out.append(f" A4. cột chưa có tên SQL: {len(watch.no_name)}")
+    for number, (key, path) in enumerate(watch.no_name.items(), start=1):
+        out.append(f"     cột {number}: {_rt_column(report, key)}")
+        out.append(f"       bảng: {_rt_table(report, key[0])}")
+        out.append(f"       đường đi: {path}")
+    if after is None:
+        out.append(f" A5. gỡ các cột trên xong: ô kiểm lỗi {failed}")
+    elif after.status == "code":
+        out.append(" A5. gỡ các cột trên xong: code viết trọn SQL")
+    else:
+        out.append(f" A5. gỡ các cột trên xong: code còn dừng vì {_rt_codes(after)}")
+    outside = sorted({t.table for t in tree.outside_tables})
+    out.append(f" A6. bảng chưa có SQL trên đường tính: {len(outside)}")
+    out.extend(f"     bảng {n}: {_rt_table(report, t)}" for n, t in enumerate(outside, start=1))
+    return out
+
+
+def _rt_all_columns(reports):
+    """Phần B: mỗi công thức khác nhau của mỗi báo cáo một lượt; không cần ô nào của báo cáo."""
+    total, written, errors = 0, 0, Counter()
+    reasons, shapes, tables = Counter(), {}, Counter()
+    with_language = sum(1 for r in reports if r.culture or r.source_query_culture)
+    for report in reports:
+        tables.update(
+            _rt_code_word(entry.stop) for entry in report.table_sql.values() if entry.level != "full"
+        )
+        stub = SimpleNamespace(
+            sources=[
+                SimpleNamespace(pbi_table=t, block=f"bang_{n}" if e.level == "full" else None)
+                for n, (t, e) in enumerate(report.table_sql.items(), start=1)
+            ],
+            chain_measures=(),
+        )
+        names = _rt_dx.DaxNames.of(report)
+        for key, column in report.calculated_columns.items():
+            total += 1
+            try:
+                with _RtWatch(go_on=False) as watch:
+                    _rt_code._Writer(report, stub, names)._raw_calc(key)
+                written += 1
+            except _rt_code.CodeSqlUnsupported:
+                why, node, _ = watch.calc.get(key, ("?", "?", ""))
+                reasons[(why, node)] += 1
+                shapes.setdefault((_rt_shape(column.dax), why), Counter())[report.report_id] += 1
+            except Exception as error:  # noqa: BLE001 - ô kiểm: đếm loại lỗi, không dừng
+                errors[type(error).__name__] += 1
+    out = [
+        f"B1. báo cáo {len(reports)} (có ghi ngôn ngữ {with_language}) · cột tính thêm {total}"
+        f" · code viết được {written} · chưa {sum(reasons.values())} · ô kiểm lỗi {dict(errors) or 0}",
+        "B2. Vướng gì (lý do · dạng DAX · số cột):",
+    ]
+    out.extend(f"    {why} · {node} · {count}" for (why, node), count in reasons.most_common())
+    out.append(f"B3. {_RT_TOP} hình công thức hay gặp nhất trong số chưa viết được (số cột · số báo cáo):")
+    ranked = sorted(shapes.items(), key=lambda item: (-sum(item[1].values()), item[0]))
+    out.extend(
+        f"    {sum(c.values())} · {len(c)} · {why} · {shape}" for (shape, why), c in ranked[:_RT_TOP]
+    )
+    out.append(f"    (tổng {len(ranked)} hình khác nhau)")
+    out.append(f"B4. Bảng chưa có SQL theo mã dừng: {dict(tables.most_common()) or 'không'}")
+    return out
+
+
+_rt_config = load_agent_config()
+_rt_formulas = _rt_latest(why_rows)
+print(f"A0. Câu trả lời mới nhất có {len(_rt_formulas)} chỉ tiêu")
+for _rt_position, _rt_formula in enumerate(_rt_formulas, start=1):
+    print("\n".join(_rt_number(_rt_position, _rt_formula, _rt_config.formula_tree_max_tokens)))
+print()
+print("\n".join(_rt_all_columns(_why_search().formula_reports(AllowedDivisions.parse(DIVISIONS)))))
