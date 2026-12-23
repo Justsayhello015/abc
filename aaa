@@ -1,65 +1,2152 @@
-# Kiểu dữ liệu của các cột làm cột tính thêm dừng, và các hình công thức lần trước chưa in hết.
-# Dán vào một ô mới NGAY SAU ô check_r10, chạy ô 7 và ô check_r10 trước (ô này dùng lại hàm của nó).
-# Không gọi model, không ghi gì, không chạy SQL. Chỉ in mã, số, kiểu dữ liệu, tên hàm của Microsoft.
-# Bản 2026-12-15.
-_RT_SHAPE_TOKENS = 200  # lần này in hình công thức dài hơn
+# Kiểm hàm bảng, hàm lặp, thống kê, bắt lỗi trên Databricks thật: code viết SQL cho từng công thức
+# thử, chạy trên Databricks, rồi so với số Power BI đã cho.
+# Dán vào một ô mới ở cuối agent_chat (đã chạy ô %run ./reportez_setup), chạy một lần, vài phút.
+# Không đọc bảng nào, không gọi model, không ghi gì. Bảng, số và chữ đều là giả: chụp gửi được.
+# Cần bản chatbot_bundle mới (có 024 giai đoạn 2). Bản 2026-12-22.
+import datetime as _tb_dt
+import math
+import re
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+from chatbot.formula.code_sql import code_sql as _tb_code_sql
+from chatbot.formula.locate import FormulaTarget as _TbTarget
+from chatbot.formula.tree import build_tree as _tb_build_tree
+from chatbot.knowledge.formula_records import (
+    FormulaColumnName,
+    FormulaField,
+    FormulaMeasure,
+    FormulaPage,
+    FormulaScope,
+    FormulaSource,
+    FormulaTableSql,
+    FormulaVisual,
+    ReportFormula,
+)
+
+# Khối muốn chạy. Khối 3 và 8 là hàm phân phối, chạy lâu nhất: bỏ hai số này nếu cần xong sớm.
+TB_BLOCKS = (1, 2, 4, 5, 6, 7, 9, 10, 3, 8)
+
+# Các bảng thử, đã thành SQL gõ sẵn dòng (do chính bước pipeline viết từ công thức DAX của bảng).
+_TB_MODELS = {'P': {'measures': {'m': FormulaMeasure(measure_id='Scalar Demo::m',
+                                        name='m',
+                                        table='ProbeT',
+                                        dax='SUM(ProbeT[n])',
+                                        depends_on=(),
+                                        tier1_columns=(),
+                                        term_id=None,
+                                        format_string=None,
+                                        implicit=False,
+                                        detail_rows="'ProbeT'")},
+       'sources': {'ProbeT': FormulaSource(pbi_table='ProbeT',
+                                           kind='unresolved',
+                                           uc_objects=(),
+                                           query=None,
+                                           m_steps=(),
+                                           source_type=None,
+                                           location=None,
+                                           unresolved_reason='DAX của bảng lỗi: [Value1] không '
+                                                             'phải measure hay cột nào trong '
+                                                             'model; [Value2] không phải measure '
+                                                             'hay cột nào trong model; [Value3] '
+                                                             'không phải measure hay cột nào '
+                                                             'trong model; [Value4] không phải '
+                                                             'measure hay cột nào trong model; '
+                                                             '[Value5] không phải measure hay cột '
+                                                             'nào trong model'),
+                   'Tc': FormulaSource(pbi_table='Tc',
+                                       kind='unresolved',
+                                       uc_objects=(),
+                                       query=None,
+                                       m_steps=(),
+                                       source_type=None,
+                                       location=None,
+                                       unresolved_reason='DAX của bảng lỗi: [Value1] không phải '
+                                                         'measure hay cột nào trong model; '
+                                                         '[Value2] không phải measure hay cột nào '
+                                                         'trong model'),
+                   'Tn': FormulaSource(pbi_table='Tn',
+                                       kind='unresolved',
+                                       uc_objects=(),
+                                       query=None,
+                                       m_steps=(),
+                                       source_type=None,
+                                       location=None,
+                                       unresolved_reason='DAX của bảng lỗi: [Value] không phải '
+                                                         'measure hay cột nào trong model')},
+       'table_sql': {'ProbeT': FormulaTableSql(pbi_table='ProbeT',
+                                               level='full',
+                                               block='bang_3',
+                                               sql='WITH\n'
+                                                   'khung AS (\n'
+                                                   'SELECT 1 AS dong\n'
+                                                   '),\n'
+                                                   'tap_1 AS (\n'
+                                                   "SELECT k.dong, 'a' AS c_1, CAST(1 AS DOUBLE) "
+                                                   "AS c_2, 'x' AS c_3, TRUE AS c_4, "
+                                                   'make_date(2026, 1, 1) AS c_5\n'
+                                                   'FROM khung AS k\n'
+                                                   'UNION ALL\n'
+                                                   "SELECT k.dong, 'a' AS c_1, CAST(1 AS DOUBLE) "
+                                                   "AS c_2, 'x' AS c_3, TRUE AS c_4, "
+                                                   'make_date(2026, 1, 1) AS c_5\n'
+                                                   'FROM khung AS k\n'
+                                                   'UNION ALL\n'
+                                                   "SELECT k.dong, 'a' AS c_1, CAST(3 AS DOUBLE) "
+                                                   'AS c_2, CAST(NULL AS STRING) AS c_3, FALSE AS '
+                                                   'c_4, date_add(make_date(2026, 1, 1), 3 - 1) '
+                                                   'AS c_5\n'
+                                                   'FROM khung AS k\n'
+                                                   'UNION ALL\n'
+                                                   "SELECT k.dong, 'b' AS c_1, CAST(NULL AS "
+                                                   "DOUBLE) AS c_2, 'y' AS c_3, CAST(NULL AS "
+                                                   'BOOLEAN) AS c_4, CAST(NULL AS DATE) AS c_5\n'
+                                                   'FROM khung AS k\n'
+                                                   'UNION ALL\n'
+                                                   "SELECT k.dong, 'b' AS c_1, CAST(4 AS DOUBLE) "
+                                                   "AS c_2, '' AS c_3, TRUE AS c_4, "
+                                                   'date_add(make_date(2026, 1, 1), 2 - 1) AS '
+                                                   'c_5\n'
+                                                   'FROM khung AS k\n'
+                                                   'UNION ALL\n'
+                                                   "SELECT k.dong, 'c' AS c_1, CAST(4 AS DOUBLE) "
+                                                   "AS c_2, 'x' AS c_3, FALSE AS c_4, "
+                                                   'date_add(make_date(2026, 1, 1), 5 - 1) AS '
+                                                   'c_5\n'
+                                                   'FROM khung AS k\n'
+                                                   '),\n'
+                                                   'tap_2 AS (\n'
+                                                   'SELECT k.dong, k.c_1 AS c_1, k.c_2 AS c_2, '
+                                                   'k.c_3 AS c_3, k.c_4 AS c_4, k.c_5 AS c_5\n'
+                                                   'FROM tap_1 AS k\n'
+                                                   ')\n'
+                                                   'SELECT k.c_1 AS `k`, k.c_2 AS `n`, k.c_3 AS '
+                                                   '`t`, k.c_4 AS `b`, k.c_5 AS `d`\n'
+                                                   'FROM tap_2 AS k',
+                                               reads=(),
+                                               needs=(),
+                                               built_from=(),
+                                               stop=None,
+                                               stop_detail=None,
+                                               supply_kind=None,
+                                               source_note=None,
+                                               check_notes=(),
+                                               generated_by='code',
+                                               dax_function='SELECTCOLUMNS',
+                                               dax_function_read=True),
+                     'Tc': FormulaTableSql(pbi_table='Tc',
+                                           level='full',
+                                           block='bang_4',
+                                           sql='WITH\n'
+                                               'khung AS (\n'
+                                               'SELECT 1 AS dong\n'
+                                               '),\n'
+                                               'tap_1 AS (\n'
+                                               "SELECT k.dong, 'b' AS c_1, CAST(1 AS DOUBLE) AS "
+                                               'c_2\n'
+                                               'FROM khung AS k\n'
+                                               'UNION ALL\n'
+                                               "SELECT k.dong, 'A' AS c_1, CAST(2 AS DOUBLE) AS "
+                                               'c_2\n'
+                                               'FROM khung AS k\n'
+                                               'UNION ALL\n'
+                                               "SELECT k.dong, 'a' AS c_1, CAST(3 AS DOUBLE) AS "
+                                               'c_2\n'
+                                               'FROM khung AS k\n'
+                                               'UNION ALL\n'
+                                               "SELECT k.dong, 'B' AS c_1, CAST(4 AS DOUBLE) AS "
+                                               'c_2\n'
+                                               'FROM khung AS k\n'
+                                               '),\n'
+                                               'tap_2 AS (\n'
+                                               'SELECT k.dong, k.c_1 AS c_1, k.c_2 AS c_2\n'
+                                               'FROM tap_1 AS k\n'
+                                               ')\n'
+                                               'SELECT k.c_1 AS `t`, k.c_2 AS `i`\n'
+                                               'FROM tap_2 AS k',
+                                           reads=(),
+                                           needs=(),
+                                           built_from=(),
+                                           stop=None,
+                                           stop_detail=None,
+                                           supply_kind=None,
+                                           source_note=None,
+                                           check_notes=(),
+                                           generated_by='code',
+                                           dax_function='SELECTCOLUMNS',
+                                           dax_function_read=True),
+                     'Tn': FormulaTableSql(pbi_table='Tn',
+                                           level='full',
+                                           block='bang_5',
+                                           sql='WITH\n'
+                                               'khung AS (\n'
+                                               'SELECT 1 AS dong\n'
+                                               '),\n'
+                                               'tap_1 AS (\n'
+                                               'SELECT k.dong, 1 AS c_1, 10 AS c_2, 1 AS c_3\n'
+                                               'FROM khung AS k\n'
+                                               '),\n'
+                                               'tap_2 AS (\n'
+                                               'SELECT m.dong, m.v AS c_1 FROM (SELECT q.dong, '
+                                               'explode(CASE WHEN s_lo IS NULL OR s_hi IS NULL OR '
+                                               's_st IS NULL THEN '
+                                               "array(CAST(raise_error('GENERATESERIES: an "
+                                               "argument is BLANK') AS DOUBLE)) WHEN s_st <= 0 "
+                                               "THEN array(CAST(raise_error('GENERATESERIES: the "
+                                               "step is not above 0') AS DOUBLE)) WHEN s_lo > "
+                                               's_hi THEN filter(array(CAST(0 AS DOUBLE)), v -> '
+                                               'FALSE) WHEN s_lo = floor(s_lo) AND s_st = '
+                                               'floor(s_st) THEN transform(sequence(CAST(s_lo AS '
+                                               'BIGINT), CAST(floor(s_hi) AS BIGINT), CAST(s_st '
+                                               'AS BIGINT)), v -> CAST(v AS DOUBLE)) ELSE '
+                                               'aggregate(sequence(1, CAST(floor(try_divide(s_hi '
+                                               '- s_lo, s_st)) AS BIGINT) + 2), array(s_lo), '
+                                               '(acc, i) -> CASE WHEN element_at(acc, -1) + s_st '
+                                               '<= s_hi THEN array_append(acc, element_at(acc, '
+                                               '-1) + s_st) ELSE acc END) END) AS v FROM (SELECT '
+                                               'p.dong, CAST(p.c_1 AS DOUBLE) AS s_lo, CAST(p.c_2 '
+                                               'AS DOUBLE) AS s_hi, CAST(p.c_3 AS DOUBLE) AS s_st '
+                                               'FROM tap_1 AS p) AS q) AS m\n'
+                                               '),\n'
+                                               'tap_3 AS (\n'
+                                               'SELECT k.dong, (k.c_1 * 1.0) AS c_1\n'
+                                               'FROM tap_2 AS k\n'
+                                               ')\n'
+                                               'SELECT k.c_1 AS `v`\n'
+                                               'FROM tap_3 AS k',
+                                           reads=(),
+                                           needs=(),
+                                           built_from=(),
+                                           stop=None,
+                                           stop_detail=None,
+                                           supply_kind=None,
+                                           source_note=None,
+                                           check_notes=(),
+                                           generated_by='code',
+                                           dax_function='SELECTCOLUMNS',
+                                           dax_function_read=True)},
+       'column_names': {('ProbeT', 'b'): FormulaColumnName(table='ProbeT',
+                                                           column='b',
+                                                           sql_name='b',
+                                                           source_name=None,
+                                                           source_object=None,
+                                                           data_type='boolean',
+                                                           origin='step',
+                                                           reason=None),
+                        ('ProbeT', 'd'): FormulaColumnName(table='ProbeT',
+                                                           column='d',
+                                                           sql_name='d',
+                                                           source_name=None,
+                                                           source_object=None,
+                                                           data_type='dateTime',
+                                                           origin='step',
+                                                           reason=None),
+                        ('ProbeT', 'k'): FormulaColumnName(table='ProbeT',
+                                                           column='k',
+                                                           sql_name='k',
+                                                           source_name=None,
+                                                           source_object=None,
+                                                           data_type='string',
+                                                           origin='step',
+                                                           reason=None),
+                        ('ProbeT', 'n'): FormulaColumnName(table='ProbeT',
+                                                           column='n',
+                                                           sql_name='n',
+                                                           source_name=None,
+                                                           source_object=None,
+                                                           data_type='int64',
+                                                           origin='step',
+                                                           reason=None),
+                        ('ProbeT', 't'): FormulaColumnName(table='ProbeT',
+                                                           column='t',
+                                                           sql_name='t',
+                                                           source_name=None,
+                                                           source_object=None,
+                                                           data_type='string',
+                                                           origin='step',
+                                                           reason=None),
+                        ('Tc', 'i'): FormulaColumnName(table='Tc',
+                                                       column='i',
+                                                       sql_name='i',
+                                                       source_name=None,
+                                                       source_object=None,
+                                                       data_type='int64',
+                                                       origin='step',
+                                                       reason=None),
+                        ('Tc', 't'): FormulaColumnName(table='Tc',
+                                                       column='t',
+                                                       sql_name='t',
+                                                       source_name=None,
+                                                       source_object=None,
+                                                       data_type='string',
+                                                       origin='step',
+                                                       reason=None),
+                        ('Tn', 'v'): FormulaColumnName(table='Tn',
+                                                       column='v',
+                                                       sql_name='v',
+                                                       source_name=None,
+                                                       source_object=None,
+                                                       data_type='double',
+                                                       origin='step',
+                                                       reason=None)}},
+ 'Q': {'measures': {'bad': FormulaMeasure(measure_id='Scalar Demo::bad',
+                                          name='bad',
+                                          table='Qn',
+                                          dax='SQRT(MIN(Qn[m]))',
+                                          depends_on=(),
+                                          tier1_columns=(),
+                                          term_id=None,
+                                          format_string=None,
+                                          implicit=False,
+                                          detail_rows="'Qn'")},
+       'sources': {'Qn': FormulaSource(pbi_table='Qn',
+                                       kind='unresolved',
+                                       uc_objects=(),
+                                       query=None,
+                                       m_steps=(),
+                                       source_type=None,
+                                       location=None,
+                                       unresolved_reason='DAX của bảng lỗi: [Value1] không phải '
+                                                         'measure hay cột nào trong model; '
+                                                         '[Value2] không phải measure hay cột nào '
+                                                         'trong model; [Value3] không phải '
+                                                         'measure hay cột nào trong model; '
+                                                         '[Value4] không phải measure hay cột nào '
+                                                         'trong model; [Value5] không phải '
+                                                         'measure hay cột nào trong model; '
+                                                         '[Value6] không phải measure hay cột nào '
+                                                         'trong model; [Value7] không phải '
+                                                         'measure hay cột nào trong model; '
+                                                         '[Value8] không phải measure hay cột nào '
+                                                         'trong model'),
+                   'Qs': FormulaSource(pbi_table='Qs',
+                                       kind='unresolved',
+                                       uc_objects=(),
+                                       query=None,
+                                       m_steps=(),
+                                       source_type=None,
+                                       location=None,
+                                       unresolved_reason='DAX của bảng lỗi: [Value1] không phải '
+                                                         'measure hay cột nào trong model; '
+                                                         '[Value2] không phải measure hay cột nào '
+                                                         'trong model; [Value3] không phải '
+                                                         'measure hay cột nào trong model; '
+                                                         '[Value4] không phải measure hay cột nào '
+                                                         'trong model; [Value5] không phải '
+                                                         'measure hay cột nào trong model; '
+                                                         '[Value6] không phải measure hay cột nào '
+                                                         'trong model')},
+       'table_sql': {'Qn': FormulaTableSql(pbi_table='Qn',
+                                           level='full',
+                                           block='bang_3',
+                                           sql='WITH\n'
+                                               'khung AS (\n'
+                                               'SELECT 1 AS dong\n'
+                                               '),\n'
+                                               'tap_1 AS (\n'
+                                               'SELECT k.dong, CAST(1.0 AS DOUBLE) AS c_1, '
+                                               'CAST(1.5 AS DOUBLE) AS c_2, CAST(0.1 AS DOUBLE) '
+                                               "AS c_3, 'abc' AS c_4, CAST(0.0 AS DOUBLE) AS c_5, "
+                                               "CAST(-1.0 AS DOUBLE) AS c_6, '2' AS c_7, "
+                                               'CAST(-4.0 AS DOUBLE) AS c_8\n'
+                                               'FROM khung AS k\n'
+                                               'UNION ALL\n'
+                                               'SELECT k.dong, CAST(2.0 AS DOUBLE) AS c_1, '
+                                               'CAST(1.5 AS DOUBLE) AS c_2, CAST(0.1 AS DOUBLE) '
+                                               "AS c_3, 'abc' AS c_4, CAST(0.0 AS DOUBLE) AS c_5, "
+                                               "CAST(-1.0 AS DOUBLE) AS c_6, '2' AS c_7, "
+                                               'CAST(-4.0 AS DOUBLE) AS c_8\n'
+                                               'FROM khung AS k\n'
+                                               'UNION ALL\n'
+                                               'SELECT k.dong, CAST(3.0 AS DOUBLE) AS c_1, '
+                                               'CAST(1.5 AS DOUBLE) AS c_2, CAST(0.1 AS DOUBLE) '
+                                               "AS c_3, 'abc' AS c_4, CAST(0.0 AS DOUBLE) AS c_5, "
+                                               "CAST(-1.0 AS DOUBLE) AS c_6, '2' AS c_7, "
+                                               'CAST(-4.0 AS DOUBLE) AS c_8\n'
+                                               'FROM khung AS k\n'
+                                               'UNION ALL\n'
+                                               'SELECT k.dong, CAST(4.0 AS DOUBLE) AS c_1, '
+                                               'CAST(1.5 AS DOUBLE) AS c_2, CAST(0.1 AS DOUBLE) '
+                                               "AS c_3, 'abc' AS c_4, CAST(0.0 AS DOUBLE) AS c_5, "
+                                               "CAST(-1.0 AS DOUBLE) AS c_6, '2' AS c_7, "
+                                               'CAST(-4.0 AS DOUBLE) AS c_8\n'
+                                               'FROM khung AS k\n'
+                                               '),\n'
+                                               'tap_2 AS (\n'
+                                               'SELECT k.dong, k.c_1 AS c_1, k.c_2 AS c_2, k.c_3 '
+                                               'AS c_3, k.c_4 AS c_4, k.c_5 AS c_5, k.c_6 AS c_6, '
+                                               'k.c_7 AS c_7, k.c_8 AS c_8\n'
+                                               'FROM tap_1 AS k\n'
+                                               ')\n'
+                                               'SELECT k.c_1 AS `v`, k.c_2 AS `p`, k.c_3 AS `q`, '
+                                               'k.c_4 AS `s`, k.c_5 AS `z`, k.c_6 AS `m`, k.c_7 '
+                                               'AS `s2`, k.c_8 AS `m4`\n'
+                                               'FROM tap_2 AS k',
+                                           reads=(),
+                                           needs=(),
+                                           built_from=(),
+                                           stop=None,
+                                           stop_detail=None,
+                                           supply_kind=None,
+                                           source_note=None,
+                                           check_notes=(),
+                                           generated_by='code',
+                                           dax_function='SELECTCOLUMNS',
+                                           dax_function_read=True),
+                     'Qs': FormulaTableSql(pbi_table='Qs',
+                                           level='full',
+                                           block='bang_4',
+                                           sql='WITH\n'
+                                               'khung AS (\n'
+                                               'SELECT 1 AS dong\n'
+                                               '),\n'
+                                               'tap_1 AS (\n'
+                                               'SELECT k.dong, CAST(1.0 AS DOUBLE) AS c_1, '
+                                               "CAST(-1.0 AS DOUBLE) AS c_2, 'a' AS c_3, TRUE AS "
+                                               "c_4, '1' AS c_5, make_date(2026, 1, 1) AS c_6\n"
+                                               'FROM khung AS k\n'
+                                               'UNION ALL\n'
+                                               'SELECT k.dong, CAST(4.0 AS DOUBLE) AS c_1, '
+                                               "CAST(1.0 AS DOUBLE) AS c_2, 'b' AS c_3, FALSE AS "
+                                               "c_4, '2' AS c_5, date_add(make_date(2026, 1, 1), "
+                                               '2 - 1) AS c_6\n'
+                                               'FROM khung AS k\n'
+                                               '),\n'
+                                               'tap_2 AS (\n'
+                                               'SELECT k.dong, k.c_1 AS c_1, k.c_2 AS c_2, k.c_3 '
+                                               'AS c_3, k.c_4 AS c_4, k.c_5 AS c_5, k.c_6 AS c_6\n'
+                                               'FROM tap_1 AS k\n'
+                                               ')\n'
+                                               'SELECT k.c_1 AS `v`, k.c_2 AS `w`, k.c_3 AS `t`, '
+                                               'k.c_4 AS `b`, k.c_5 AS `s`, k.c_6 AS `d`\n'
+                                               'FROM tap_2 AS k',
+                                           reads=(),
+                                           needs=(),
+                                           built_from=(),
+                                           stop=None,
+                                           stop_detail=None,
+                                           supply_kind=None,
+                                           source_note=None,
+                                           check_notes=(),
+                                           generated_by='code',
+                                           dax_function='SELECTCOLUMNS',
+                                           dax_function_read=True)},
+       'column_names': {('Qn', 'm'): FormulaColumnName(table='Qn',
+                                                       column='m',
+                                                       sql_name='m',
+                                                       source_name=None,
+                                                       source_object=None,
+                                                       data_type='double',
+                                                       origin='step',
+                                                       reason=None),
+                        ('Qn', 'm4'): FormulaColumnName(table='Qn',
+                                                        column='m4',
+                                                        sql_name='m4',
+                                                        source_name=None,
+                                                        source_object=None,
+                                                        data_type='double',
+                                                        origin='step',
+                                                        reason=None),
+                        ('Qn', 'p'): FormulaColumnName(table='Qn',
+                                                       column='p',
+                                                       sql_name='p',
+                                                       source_name=None,
+                                                       source_object=None,
+                                                       data_type='double',
+                                                       origin='step',
+                                                       reason=None),
+                        ('Qn', 'q'): FormulaColumnName(table='Qn',
+                                                       column='q',
+                                                       sql_name='q',
+                                                       source_name=None,
+                                                       source_object=None,
+                                                       data_type='double',
+                                                       origin='step',
+                                                       reason=None),
+                        ('Qn', 's'): FormulaColumnName(table='Qn',
+                                                       column='s',
+                                                       sql_name='s',
+                                                       source_name=None,
+                                                       source_object=None,
+                                                       data_type='string',
+                                                       origin='step',
+                                                       reason=None),
+                        ('Qn', 's2'): FormulaColumnName(table='Qn',
+                                                        column='s2',
+                                                        sql_name='s2',
+                                                        source_name=None,
+                                                        source_object=None,
+                                                        data_type='string',
+                                                        origin='step',
+                                                        reason=None),
+                        ('Qn', 'v'): FormulaColumnName(table='Qn',
+                                                       column='v',
+                                                       sql_name='v',
+                                                       source_name=None,
+                                                       source_object=None,
+                                                       data_type='double',
+                                                       origin='step',
+                                                       reason=None),
+                        ('Qn', 'z'): FormulaColumnName(table='Qn',
+                                                       column='z',
+                                                       sql_name='z',
+                                                       source_name=None,
+                                                       source_object=None,
+                                                       data_type='double',
+                                                       origin='step',
+                                                       reason=None),
+                        ('Qs', 'b'): FormulaColumnName(table='Qs',
+                                                       column='b',
+                                                       sql_name='b',
+                                                       source_name=None,
+                                                       source_object=None,
+                                                       data_type='boolean',
+                                                       origin='step',
+                                                       reason=None),
+                        ('Qs', 'd'): FormulaColumnName(table='Qs',
+                                                       column='d',
+                                                       sql_name='d',
+                                                       source_name=None,
+                                                       source_object=None,
+                                                       data_type='dateTime',
+                                                       origin='step',
+                                                       reason=None),
+                        ('Qs', 's'): FormulaColumnName(table='Qs',
+                                                       column='s',
+                                                       sql_name='s',
+                                                       source_name=None,
+                                                       source_object=None,
+                                                       data_type='string',
+                                                       origin='step',
+                                                       reason=None),
+                        ('Qs', 't'): FormulaColumnName(table='Qs',
+                                                       column='t',
+                                                       sql_name='t',
+                                                       source_name=None,
+                                                       source_object=None,
+                                                       data_type='string',
+                                                       origin='step',
+                                                       reason=None),
+                        ('Qs', 'v'): FormulaColumnName(table='Qs',
+                                                       column='v',
+                                                       sql_name='v',
+                                                       source_name=None,
+                                                       source_object=None,
+                                                       data_type='double',
+                                                       origin='step',
+                                                       reason=None),
+                        ('Qs', 'w'): FormulaColumnName(table='Qs',
+                                                       column='w',
+                                                       sql_name='w',
+                                                       source_name=None,
+                                                       source_object=None,
+                                                       data_type='double',
+                                                       origin='step',
+                                                       reason=None)}},
+ 'D': {'measures': {},
+       'sources': {'Qd': FormulaSource(pbi_table='Qd',
+                                       kind='derived',
+                                       uc_objects=(),
+                                       query=None,
+                                       m_steps=(),
+                                       source_type=None,
+                                       location=None,
+                                       unresolved_reason=None)},
+       'table_sql': {'Qd': FormulaTableSql(pbi_table='Qd',
+                                           level='full',
+                                           block='bang_3',
+                                           sql='WITH\n'
+                                               'khung AS (\n'
+                                               'SELECT 1 AS dong\n'
+                                               '),\n'
+                                               'tap_1 AS (\n'
+                                               'SELECT k.dong, CAST(0 AS DOUBLE) AS c_1, CAST(1 '
+                                               'AS DOUBLE) AS c_2, CAST(-1 AS DOUBLE) AS c_3, '
+                                               'CAST(1.5 AS DOUBLE) AS c_4, CAST(NULL AS DOUBLE) '
+                                               'AS c_5\n'
+                                               'FROM khung AS k\n'
+                                               ')\n'
+                                               'SELECT k.c_1 AS `zero`, k.c_2 AS `one`, k.c_3 AS '
+                                               '`neg1`, k.c_4 AS `x15`, k.c_5 AS `nul`\n'
+                                               'FROM tap_1 AS k',
+                                           reads=(),
+                                           needs=(),
+                                           built_from=(),
+                                           stop=None,
+                                           stop_detail=None,
+                                           supply_kind=None,
+                                           source_note=None,
+                                           check_notes=(),
+                                           generated_by='code',
+                                           dax_function='DATATABLE',
+                                           dax_function_read=True)},
+       'column_names': {('Qd', 'neg1'): FormulaColumnName(table='Qd',
+                                                          column='neg1',
+                                                          sql_name='neg1',
+                                                          source_name=None,
+                                                          source_object=None,
+                                                          data_type='double',
+                                                          origin='step',
+                                                          reason=None),
+                        ('Qd', 'nul'): FormulaColumnName(table='Qd',
+                                                         column='nul',
+                                                         sql_name='nul',
+                                                         source_name=None,
+                                                         source_object=None,
+                                                         data_type='double',
+                                                         origin='step',
+                                                         reason=None),
+                        ('Qd', 'one'): FormulaColumnName(table='Qd',
+                                                         column='one',
+                                                         sql_name='one',
+                                                         source_name=None,
+                                                         source_object=None,
+                                                         data_type='double',
+                                                         origin='step',
+                                                         reason=None),
+                        ('Qd', 'x15'): FormulaColumnName(table='Qd',
+                                                         column='x15',
+                                                         sql_name='x15',
+                                                         source_name=None,
+                                                         source_object=None,
+                                                         data_type='double',
+                                                         origin='step',
+                                                         reason=None),
+                        ('Qd', 'zero'): FormulaColumnName(table='Qd',
+                                                          column='zero',
+                                                          sql_name='zero',
+                                                          source_name=None,
+                                                          source_object=None,
+                                                          data_type='double',
+                                                          origin='step',
+                                                          reason=None)}}}
+
+# (khối, mã ca, bảng thử, công thức DAX, cách so, số Power BI, sai số cho phép). Cách so:
+# GIA TRI = số hay chữ; HOA THUONG = chữ, không kể hoa thường; THU TU x = các phần cách nhau bởi x,
+# không kể thứ tự; NGAY = ngày giờ | chữ Power BI hiện; TRONG = ô trống; LOI = Power BI báo lỗi, SQL cũng phải báo lỗi;
+# DUNG = code chưa viết được (đã biết), hoặc SQL báo lỗi, hoặc ra đúng số.
+_TB_CASES = (
+    (1, 'e01', '', 'IFERROR(1 / 0, 5)', 'GIA TRI', '5', 1e-13),
+    (1, 'e02', '', 'IFERROR(SQRT(-1), 5)', 'GIA TRI', '5', 1e-13),
+    (1, 'e03', '', 'IFERROR(SQRT(-1), BLANK())', 'TRONG', '', 1e-13),
+    (1, 'e04', '', 'IFERROR(MOD(5, 0), "x")', 'GIA TRI', 'x', 1e-13),
+    (1, 'e05', '', 'IFERROR(VALUE("abc"), -1)', 'GIA TRI', '-1', 1e-13),
+    (1, 'e06', '', 'IFERROR(BLANK(), 7)', 'TRONG', '', 1e-13),
+    (1, 'e07', '', 'ISERROR(SQRT(-1))', 'GIA TRI', 'TRUE', 1e-13),
+    (1, 'e08', '', 'ISERROR(BLANK())', 'GIA TRI', 'FALSE', 1e-13),
+    (1, 'e09', '', 'ISERROR(1 / 0)', 'GIA TRI', 'TRUE', 1e-13),
+    (1, 'e10', '', 'ISERROR(VALUE("12"))', 'GIA TRI', 'FALSE', 1e-13),
+    (1, 'e11', '', 'IFERROR(ERROR("x"), 1)', 'GIA TRI', '1', 1e-13),
+    (1, 'e12', '', 'ERROR("x")', 'LOI', '', 1e-13),
+    (1, 'e13', '', 'IFERROR(SUMX({1, -1}, SQRT([Value])), 9)', 'LOI', '', 1e-13),
+    (1, 'e14', '', 'IFERROR(FIND("z", "abc"), 0) + 1', 'GIA TRI', '1', 1e-13),
+    (1, 'e15', '', 'IFERROR(0 / 0, 3)', 'GIA TRI', '3', 1e-13),
+    (1, 'e16', '', 'ISERROR(0 / 0)', 'GIA TRI', 'TRUE', 1e-13),
+    (1, 'e17', '', 'IFERROR(SELECTCOLUMNS({1, 2}, "x", [Value]) + 0, 4)', 'GIA TRI', '4', 1e-13),
+    (1, 'e18', '', 'SELECTCOLUMNS({7}, "x", [Value]) + 1', 'GIA TRI', '8', 1e-13),
+    (1, 'e19', '', 'SELECTCOLUMNS(FILTER({1}, FALSE()), "x", [Value]) + 1', 'GIA TRI', '1', 1e-13),
+    (1, 'e20', '', 'IFERROR(SQRT(-1), SQRT(-4))', 'LOI', '', 1e-13),
+    (1, 'k01', '', 'CONTAINS({1, 2, 3}, [Value], 2)', 'GIA TRI', 'TRUE', 1e-13),
+    (1, 'k02', '', 'CONTAINS({"a", "b"}, [Value], "A")', 'GIA TRI', 'TRUE', 1e-13),
+    (1, 'k03', '', 'CONTAINS({("a", 1), ("b", 2)}, [Value1], "a", [Value2], 2)', 'GIA TRI', 'FALSE', 1e-13),
+    (1, 'k04', '', 'CONTAINS({("a", 1), ("b", 2)}, [Value1], "b", [Value2], 2)', 'GIA TRI', 'TRUE', 1e-13),
+    (1, 'k05', '', 'CONTAINSROW({1, 2, 3}, 2)', 'GIA TRI', 'TRUE', 1e-13),
+    (1, 'k06', '', 'CONTAINSROW({("a", 1), ("b", 2)}, "b", 2)', 'GIA TRI', 'TRUE', 1e-13),
+    (1, 'k07', '', '2 IN {1, 2, 3}', 'GIA TRI', 'TRUE', 1e-13),
+    (1, 'k08', '', '4 IN {1, 2, 3}', 'GIA TRI', 'FALSE', 1e-13),
+    (1, 'k09', '', 'BLANK() IN {BLANK()}', 'GIA TRI', 'TRUE', 1e-13),
+    (1, 'k10', '', '("a", 1) IN {("a", 1), ("b", 2)}', 'GIA TRI', 'TRUE', 1e-13),
+    (1, 'k11', '', 'NOT (2 IN {1, 3})', 'GIA TRI', 'TRUE', 1e-13),
+    (1, 'k12', '', 'CONTAINS(FILTER({1}, FALSE()), [Value], 1)', 'GIA TRI', 'FALSE', 1e-13),
+    (1, 'n01', '', 'CONVERT("12", INTEGER)', 'GIA TRI', '12', 1e-13),
+    (1, 'n02', '', 'CONVERT(1.5, INTEGER)', 'GIA TRI', '2', 1e-13),
+    (1, 'n03', '', 'CONVERT(2.5, INTEGER)', 'GIA TRI', '3', 1e-13),
+    (1, 'n04', '', 'CONVERT(-2.5, INTEGER)', 'GIA TRI', '-3', 1e-13),
+    (1, 'n05', '', 'CONVERT("1.5", DOUBLE)', 'GIA TRI', '1.5', 1e-13),
+    (1, 'n06', '', 'CONVERT(1, BOOLEAN)', 'GIA TRI', 'TRUE', 1e-13),
+    (1, 'n07', '', 'CONVERT(0, BOOLEAN)', 'GIA TRI', 'FALSE', 1e-13),
+    (1, 'n08', '', 'CONVERT(-0.5, BOOLEAN)', 'GIA TRI', 'TRUE', 1e-13),
+    (1, 'n09', '', 'CONVERT("abc", INTEGER)', 'LOI', '', 1e-13),
+    (1, 'n10', '', 'CONVERT(DATE(2026, 1, 2), DOUBLE)', 'GIA TRI', '46024', 1e-13),
+    (1, 'n11', '', 'CONVERT(46024.5, DATETIME)', 'NGAY', '2026-01-02 12:00:00|1/2/2026 12:00:00 PM', 1e-13),
+    (1, 'n12', '', 'CONVERT(1.23456, CURRENCY)', 'GIA TRI', '1.2346', 1e-13),
+    (1, 'n13', '', 'CONVERT(1.23455, CURRENCY)', 'GIA TRI', '1.2346', 1e-13),
+    (1, 'n14', '', 'CONVERT(BLANK(), INTEGER)', 'TRONG', '', 1e-13),
+    (1, 'n15', '', 'CONVERT(12, STRING)', 'GIA TRI', '12', 1e-13),
+    (1, 'n16', '', 'CONVERT(0.1 + 0.2, STRING)', 'GIA TRI', '0.3', 1e-13),
+    (1, 'n17', '', 'CONVERT("2026-01-02", DATETIME)', 'NGAY', '2026-01-02 00:00:00|1/2/2026', 1e-13),
+    (1, 'n18', '', 'CONVERT(TRUE(), INTEGER)', 'GIA TRI', '1', 1e-13),
+    (1, 'n19', '', 'CONVERT("TRUE", BOOLEAN)', 'GIA TRI', 'TRUE', 1e-13),
+    (1, 'n20', '', 'CONVERT(DATE(2026, 1, 2), INTEGER)', 'GIA TRI', '46024', 1e-13),
+    (1, 'n21', '', 'CONVERT(BLANK(), STRING)', 'TRONG', '', 1e-13),
+    (1, 'n22', '', 'CONVERT(BLANK(), BOOLEAN)', 'GIA TRI', 'FALSE', 1e-13),
+    (1, 'x01', '', 'SUMX({1, 2, BLANK(), 4}, [Value])', 'GIA TRI', '7', 1e-13),
+    (1, 'x02', '', 'SUMX({BLANK()}, [Value])', 'TRONG', '', 1e-13),
+    (1, 'x03', '', 'SUMX(FILTER({1}, FALSE()), [Value])', 'TRONG', '', 1e-13),
+    (1, 'x04', '', 'AVERAGEX({1, 2, BLANK(), 4}, [Value])', 'GIA TRI', '2.33333333333333', 1e-13),
+    (1, 'x05', '', 'AVERAGEX(FILTER({1}, FALSE()), [Value])', 'TRONG', '', 1e-13),
+    (1, 'x06', '', 'AVERAGEX({1, 2, 0}, [Value])', 'GIA TRI', '1', 1e-13),
+    (1, 'x07', '', 'COUNTX({1, BLANK(), 3}, [Value])', 'GIA TRI', '2', 1e-13),
+    (1, 'x08', '', 'COUNTX({"a", "", BLANK()}, [Value])', 'GIA TRI', '2', 1e-13),
+    (1, 'x09', '', 'COUNTAX({"a", "", BLANK()}, [Value])', 'GIA TRI', '2', 1e-13),
+    (1, 'x10', '', 'COUNTX(FILTER({1}, FALSE()), [Value])', 'TRONG', '', 1e-13),
+    (1, 'x11', '', 'MINX({3, BLANK(), 1}, [Value])', 'GIA TRI', '1', 1e-13),
+    (1, 'x12', '', 'MAXX({-1, BLANK()}, [Value])', 'GIA TRI', '-1', 1e-13),
+    (1, 'x13', '', 'MINX({-1, BLANK()}, [Value])', 'GIA TRI', '-1', 1e-13),
+    (1, 'x14', '', 'MINX({"b", "a", "B"}, [Value])', 'GIA TRI', 'a', 1e-13),
+    (1, 'x15', '', 'MAXX({"b", "a", "B"}, [Value])', 'HOA THUONG', 'b', 1e-13),
+    (1, 'x16', '', 'MAXX({"a", "A"}, [Value])', 'HOA THUONG', 'a', 1e-13),
+    (1, 'x17', '', 'MINX({DATE(2026, 1, 2), DATE(2025, 5, 1)}, [Value])', 'NGAY', '2025-05-01 00:00:00|5/1/2025', 1e-13),
+    (1, 'x18', '', 'MAXX(FILTER({1}, FALSE()), [Value])', 'TRONG', '', 1e-13),
+    (1, 'x19', '', 'PRODUCTX({2, 3, BLANK(), 4}, [Value])', 'GIA TRI', '24', 1e-13),
+    (1, 'x20', '', 'PRODUCTX(FILTER({1}, FALSE()), [Value])', 'TRONG', '', 1e-13),
+    (1, 'x21', '', 'PRODUCTX({0.1, 3}, [Value])', 'GIA TRI', '0.3', 1e-13),
+    (1, 'x22', '', 'PRODUCTX({BLANK()}, [Value])', 'TRONG', '', 1e-13),
+    (1, 'x23', '', 'COUNTROWS({1, 2, 2})', 'GIA TRI', '3', 1e-13),
+    (1, 'x24', '', 'COUNTROWS(FILTER({1}, FALSE()))', 'TRONG', '', 1e-13),
+    (1, 'x25', '', 'COUNTROWS(DISTINCT({1, 2, 2, BLANK()}))', 'GIA TRI', '3', 1e-13),
+    (1, 'x26', '', 'MEDIANX({1, 3, 2, BLANK()}, [Value])', 'GIA TRI', '1.5', 1e-13),
+    (1, 'x27', '', 'MEDIANX({1, 2, 3, 4}, [Value])', 'GIA TRI', '2.5', 1e-13),
+    (1, 'x28', '', 'MEDIANX(FILTER({1}, FALSE()), [Value])', 'TRONG', '', 1e-13),
+    (1, 'x29', '', 'PERCENTILEX.INC({1, 2, 3, 4}, [Value], 0.25)', 'GIA TRI', '1.75', 1e-13),
+    (1, 'x30', '', 'PERCENTILEX.INC({1, 2, 3, 4}, [Value], 0)', 'GIA TRI', '1', 1e-13),
+    (1, 'x31', '', 'PERCENTILEX.INC({1, 2, 3, 4}, [Value], 1)', 'GIA TRI', '4', 1e-13),
+    (1, 'x32', '', 'PERCENTILEX.INC({1, 2, 3, 4}, [Value], 1.5)', 'LOI', '', 1e-13),
+    (1, 'x33', '', 'PERCENTILEX.INC({1, BLANK(), 3}, [Value], 0.5)', 'GIA TRI', '1', 1e-13),
+    (1, 'x34', '', 'PERCENTILEX.INC({5}, [Value], 0.3)', 'GIA TRI', '5', 1e-13),
+    (1, 'x35', '', 'PERCENTILEX.EXC({1, 2, 3, 4}, [Value], 0.25)', 'GIA TRI', '1.25', 1e-13),
+    (1, 'x36', '', 'PERCENTILEX.EXC({1, 2, 3, 4}, [Value], 0.1)', 'LOI', '', 1e-13),
+    (1, 'x37', '', 'PERCENTILEX.EXC({1, 2, 3, 4}, [Value], 0.8)', 'GIA TRI', '4', 1e-13),
+    (1, 'x38', '', 'PERCENTILEX.INC(FILTER({1}, FALSE()), [Value], 0.5)', 'TRONG', '', 1e-13),
+    (1, 'x39', '', 'GEOMEANX({1, 4, 16}, [Value])', 'GIA TRI', '4', 1e-13),
+    (1, 'x40', '', 'GEOMEANX({1, 0}, [Value])', 'GIA TRI', '0', 1e-13),
+    (1, 'x41', '', 'GEOMEANX({-1, 4}, [Value])', 'GIA TRI', 'nan', 1e-13),
+    (1, 'x42', '', 'GEOMEANX({2, BLANK(), 8}, [Value])', 'GIA TRI', '4', 1e-13),
+    (1, 'x43', '', 'STDEVX.P({2, 4, 4, 4, 5, 5, 7, 9}, [Value])', 'GIA TRI', '2', 1e-13),
+    (1, 'x44', '', 'STDEVX.S({2, 4, 4, 4, 5, 5, 7, 9}, [Value])', 'GIA TRI', '2.1380899352994', 1e-13),
+    (1, 'x45', '', 'STDEVX.S({5}, [Value])', 'GIA TRI', '-nan(ind)', 1e-13),
+    (1, 'x46', '', 'STDEVX.P({5}, [Value])', 'GIA TRI', '0', 1e-13),
+    (1, 'x47', '', 'STDEVX.P({1, BLANK(), 3}, [Value])', 'GIA TRI', '1', 1e-13),
+    (1, 'x48', '', 'STDEVX.P(FILTER({1}, FALSE()), [Value])', 'TRONG', '', 1e-13),
+    (1, 'x49', '', 'VARX.P({1, 2, 3, 4}, [Value])', 'GIA TRI', '1.25', 1e-13),
+    (1, 'x50', '', 'VARX.S({1, 2}, [Value])', 'GIA TRI', '0.5', 1e-13),
+    (1, 'x51', '', 'VARX.S({1}, [Value])', 'GIA TRI', '-nan(ind)', 1e-13),
+    (1, 'x52', '', 'VARX.P({1, BLANK(), 3}, [Value])', 'GIA TRI', '1', 1e-13),
+    (1, 'x53', '', 'RANKX({1, 3, 3, 5}, [Value], 3)', 'GIA TRI', '2', 1e-13),
+    (1, 'x54', '', 'RANKX({1, 3, 3, 5}, [Value], 1)', 'GIA TRI', '4', 1e-13),
+    (1, 'x55', '', 'RANKX({1, 3, 3, 5}, [Value], 1, DESC, DENSE)', 'GIA TRI', '3', 1e-13),
+    (1, 'x56', '', 'RANKX({1, 3, 3, 5}, [Value], 3, ASC)', 'GIA TRI', '2', 1e-13),
+    (1, 'x57', '', 'RANKX({1, 3, 3, 5}, [Value], 4)', 'GIA TRI', '2', 1e-13),
+    (1, 'x58', '', 'RANKX({1, 3, 3, 5}, [Value], 6)', 'GIA TRI', '1', 1e-13),
+    (1, 'x59', '', 'RANKX({1, BLANK(), 5}, [Value], 0)', 'GIA TRI', '3', 1e-13),
+    (1, 'x60', '', 'RANKX({1, BLANK(), 5}, [Value], BLANK())', 'GIA TRI', '3', 1e-13),
+    (1, 'x61', '', 'RANKX({1, BLANK(), 5}, [Value], BLANK(), ASC)', 'GIA TRI', '1', 1e-13),
+    (1, 'x62', '', 'RANKX({1.5, 2.5}, [Value], 2)', 'GIA TRI', '2', 1e-13),
+    (1, 'x63', '', 'CONCATENATEX({"b", "a", "c"}, [Value], ",", [Value], ASC)', 'GIA TRI', 'a,b,c', 1e-13),
+    (1, 'x64', '', 'CONCATENATEX({"b", "a", "c"}, [Value], ",", [Value], DESC)', 'GIA TRI', 'c,b,a', 1e-13),
+    (1, 'x65', '', 'CONCATENATEX({"b", BLANK(), "a"}, [Value], ",", [Value], ASC)', 'GIA TRI', ',a,b', 1e-13),
+    (1, 'x66', '', 'CONCATENATEX({"b", "A", "a", "B"}, [Value], ",", [Value], ASC)', 'HOA THUONG', 'A,A,b,b', 1e-13),
+    (1, 'x67', '', 'CONCATENATEX({1.5, 2, 10}, [Value], ";", [Value], ASC)', 'GIA TRI', '1.5;2;10', 1e-13),
+    (1, 'x68', '', 'CONCATENATEX(FILTER({1}, FALSE()), [Value], ",")', 'TRONG', '', 1e-13),
+    (1, 'x69', '', 'CONCATENATEX({"a"}, [Value])', 'GIA TRI', 'a', 1e-13),
+    (1, 'x70', '', 'CONCATENATEX({"c", "a", "b"}, [Value], ",")', 'THU TU ,', 'c,a,b', 1e-13),
+    (1, 'x71', '', 'CONCATENATEX({("b", 1), ("a", 2)}, [Value1], ",", [Value2], DESC)', 'GIA TRI', 'a,b', 1e-13),
+    (1, 'x72', '', 'CONCATENATEX({("b", 1), ("a", 1)}, [Value1], ",", [Value2], ASC, [Value1], ASC)', 'GIA TRI', 'a,b', 1e-13),
+    (1, 'x73', '', 'CONCATENATEX({DATE(2026, 1, 2), DATE(2025, 12, 31)}, [Value], ",", [Value], ASC)', 'GIA TRI', '12/31/2025,1/2/2026', 1e-13),
+    (1, 'x74', '', 'CONCATENATEX({1, 2}, [Value] * 2, "+", [Value], DESC)', 'GIA TRI', '4+2', 1e-13),
+    (1, 'x75', '', 'ISEMPTY(FILTER({1}, FALSE()))', 'GIA TRI', 'TRUE', 1e-13),
+    (1, 'x76', '', 'ISEMPTY({1})', 'GIA TRI', 'FALSE', 1e-13),
+    (1, 'x77', '', 'ISEMPTY({BLANK()})', 'GIA TRI', 'FALSE', 1e-13),
+    (2, 'b01', '', 'CONCATENATEX(UNION({1, 2}, {2, 3}), [Value], ",", [Value], ASC)', 'GIA TRI', '1,2,2,3', 1e-13),
+    (2, 'b02', '', 'COUNTROWS(UNION({1}, {1}, {1}))', 'GIA TRI', '3', 1e-13),
+    (2, 'b03', '', 'CONCATENATEX(UNION(SELECTCOLUMNS({1}, "x", [Value]), SELECTCOLUMNS({2}, "y", [Value])), [x], ",", [x], ASC)', 'GIA TRI', '1,2', 1e-13),
+    (2, 'b04', '', 'CONCATENATEX(EXCEPT({1, 1, 2, 3}, {2}), [Value], ",", [Value], ASC)', 'GIA TRI', '1,1,3', 1e-13),
+    (2, 'b05', '', 'CONCATENATEX(INTERSECT({1, 1, 2, 3}, {1, 3, 4}), [Value], ",", [Value], ASC)', 'GIA TRI', '1,1,3', 1e-13),
+    (2, 'b06', '', 'COUNTROWS(INTERSECT({1}, {2}))', 'TRONG', '', 1e-13),
+    (2, 'b07', '', 'CONCATENATEX(EXCEPT({1, BLANK()}, {BLANK()}), IF(ISBLANK([Value]), "B", [Value] & ""), ",", [Value], ASC)', 'GIA TRI', '1', 1e-13),
+    (2, 'b08', '', 'COUNTROWS(EXCEPT({"a"}, {"A"}))', 'TRONG', '', 1e-13),
+    (2, 'b09', '', 'CONCATENATEX(INTERSECT({"a", "B"}, {"A", "b"}), [Value], ",", [Value], ASC)', 'HOA THUONG', 'A,b', 1e-13),
+    (2, 'b10', '', 'CONCATENATEX(EXCEPT({0, BLANK()}, {0}), IF(ISBLANK([Value]), "B", [Value] & ""), ",", [Value], ASC)', 'GIA TRI', 'B', 1e-13),
+    (2, 'b11', '', 'COUNTROWS(DISTINCT({"a", "A", "b"}))', 'GIA TRI', '2', 1e-13),
+    (2, 'b12', '', 'CONCATENATEX(DISTINCT({"a", "A", "b"}), [Value], ",", [Value], ASC)', 'HOA THUONG', 'a,b', 1e-13),
+    (2, 'b13', '', 'CONCATENATEX(DISTINCT({"A", "a", "b"}), [Value], ",", [Value], ASC)', 'HOA THUONG', 'A,b', 1e-13),
+    (2, 'b14', '', 'COUNTROWS(DISTINCT({1, 1, BLANK(), BLANK()}))', 'GIA TRI', '2', 1e-13),
+    (2, 'b15', '', 'COUNTROWS(DISTINCT({0, BLANK()}))', 'GIA TRI', '2', 1e-13),
+    (2, 'b16', '', 'COUNTROWS(DISTINCT({"", BLANK()}))', 'GIA TRI', '2', 1e-13),
+    (2, 'b17', '', 'COUNTROWS(DISTINCT({(1, "a"), (1, "a"), (1, "b")}))', 'GIA TRI', '2', 1e-13),
+    (2, 'b18', '', 'CONCATENATEX(SELECTCOLUMNS({1, 2, 2}, "x", [Value] * 10), [x], ",", [x], ASC)', 'GIA TRI', '10,20,20', 1e-13),
+    (2, 'b19', '', 'CONCATENATEX(ADDCOLUMNS({1, 2}, "d", [Value] * 2), [Value] & ":" & [d], ",", [Value], ASC)', 'GIA TRI', '1:2,2:4', 1e-13),
+    (2, 'b20', '', 'CONCATENATEX(SELECTCOLUMNS({1, 2}, "x", IF([Value] = 1, BLANK(), [Value])), [x] & "", ",", [x], ASC)', 'GIA TRI', ',2', 1e-13),
+    (2, 'b21', '', 'CONCATENATEX(ROW("a", 1, "b", "x"), [a] & [b], ",", [a], ASC)', 'GIA TRI', '1x', 1e-13),
+    (2, 'b22', '', 'CONCATENATEX(DATATABLE("n", INTEGER, "t", STRING, {{2, "b"}, {1, "a"}}), [n] & "-" & [t], ",", [n], ASC)', 'GIA TRI', '1-a,2-b', 1e-13),
+    (2, 'b23', '', 'SUMX(DATATABLE("d", DOUBLE, {{1.5}, {2.25}}), [d])', 'GIA TRI', '3.75', 1e-13),
+    (2, 'b24', '', 'MAXX(DATATABLE("d", DATETIME, {{"2026-01-02"}, {"2025-12-31"}}), [d])', 'DUNG', '1/2/2026', 1e-13),
+    (2, 'b25', '', 'SUMX(DATATABLE("c", CURRENCY, {{1.23456}}), [c])', 'GIA TRI', '1.2346', 1e-13),
+    (2, 'b26', '', 'CONCATENATEX(GENERATESERIES(1, 5, 2), [Value], ",", [Value], ASC)', 'GIA TRI', '1,3,5', 1e-13),
+    (2, 'b27', '', 'COUNTROWS(GENERATESERIES(0, 1, 0.1))', 'GIA TRI', '11', 1e-13),
+    (2, 'b28', '', 'CONCATENATEX(GENERATESERIES(0, 0.3, 0.1), [Value], ",", [Value], ASC)', 'GIA TRI', '0,0.1,0.2', 1e-13),
+    (2, 'b29', '', 'COUNTROWS(GENERATESERIES(5, 1))', 'TRONG', '', 1e-13),
+    (2, 'b30', '', 'COUNTROWS(GENERATESERIES(1, 3, 0))', 'LOI', '', 1e-13),
+    (2, 'b31', '', 'COUNTROWS(GENERATESERIES(1, 2, -1))', 'LOI', '', 1e-13),
+    (2, 'b32', '', 'CONCATENATEX(GENERATESERIES(1, 2, 0.4), [Value], ",", [Value], ASC)', 'GIA TRI', '1,1.4,1.8', 1e-13),
+    (2, 'b33', '', 'CONCATENATEX(GENERATESERIES(DATE(2026, 1, 30), DATE(2026, 2, 2), 1), FORMAT([Value], "yyyy-mm-dd"), ",", [Value], ASC)', 'GIA TRI', '2026-01-30,2026-01-31,2026-02-01,2026-02-02', 1e-13),
+    (2, 'b34', '', 'CONCATENATEX(GENERATESERIES(-1, 1), [Value], ",", [Value], ASC)', 'GIA TRI', '-1,0,1', 1e-13),
+    (2, 'b35', '', 'CONCATENATEX(TOPN(2, {1, 5, 3, 5}, [Value]), [Value], ",", [Value], ASC)', 'GIA TRI', '5,5', 1e-13),
+    (2, 'b36', '', 'CONCATENATEX(TOPN(2, {1, 3, 3, 5}, [Value]), [Value], ",", [Value], ASC)', 'GIA TRI', '3,3,5', 1e-13),
+    (2, 'b37', '', 'CONCATENATEX(TOPN(2, {1, 3, 3, 5}, [Value], ASC), [Value], ",", [Value], ASC)', 'GIA TRI', '1,3,3', 1e-13),
+    (2, 'b38', '', 'COUNTROWS(TOPN(0, {1, 2}, [Value]))', 'TRONG', '', 1e-13),
+    (2, 'b39', '', 'CONCATENATEX(TOPN(5, {1, 2}, [Value]), [Value], ",", [Value], ASC)', 'GIA TRI', '1,2', 1e-13),
+    (2, 'b40', '', 'CONCATENATEX(TOPN(1, {1, BLANK()}, [Value], ASC), IF(ISBLANK([Value]), "B", [Value] & ""), ",", [Value], ASC)', 'GIA TRI', 'B', 1e-13),
+    (2, 'b41', '', 'CONCATENATEX(TOPN(2, {("a", 1), ("b", 1), ("c", 2)}, [Value2], DESC), [Value1], ",", [Value1], ASC)', 'GIA TRI', 'a,b,c', 1e-13),
+    (2, 'b42', '', 'COUNTROWS(TOPN(1.5, {1, 2, 3}, [Value]))', 'GIA TRI', '2', 1e-13),
+    (2, 'b43', '', 'CONCATENATEX(TOPN(1, {("a", 2), ("b", 2)}, [Value2], DESC, [Value1], ASC), [Value1], ",", [Value1], ASC)', 'GIA TRI', 'a', 1e-13),
+    (2, 'b44', '', 'CONCATENATEX(TOPN(2, {"b", "A", "c"}, [Value], ASC), [Value], ",", [Value], ASC)', 'GIA TRI', 'A,b', 1e-13),
+    (2, 'b45', '', 'CONCATENATEX(CROSSJOIN(SELECTCOLUMNS({1, 2}, "n", [Value]), SELECTCOLUMNS({"a", "b"}, "t", [Value])), [n] & [t], ",", [n], ASC, [t], ASC)', 'GIA TRI', '1a,1b,2a,2b', 1e-13),
+    (2, 'b46', '', 'CONCATENATEX(GENERATE(SELECTCOLUMNS({1, 2}, "n", [Value]), FILTER(SELECTCOLUMNS({1, 2, 3}, "m", [Value]), [m] > [n])), [n] & "-" & [m], ",", [n], ASC, [m], ASC)', 'GIA TRI', '1-2,1-3,2-3', 1e-13),
+    (2, 'b47', '', 'CONCATENATEX(GENERATEALL(SELECTCOLUMNS({1, 2}, "n", [Value]), FILTER(SELECTCOLUMNS({1, 2, 3}, "m", [Value]), [m] > [n] + 1)), [n] & "-" & [m], ",", [n], ASC)', 'GIA TRI', '1-3,2-', 1e-13),
+    (2, 'b48', '', 'COUNTROWS(GENERATE(SELECTCOLUMNS({1, 2}, "n", [Value]), FILTER(SELECTCOLUMNS({1, 2, 3}, "m", [Value]), FALSE())))', 'TRONG', '', 1e-13),
+    (2, 'b49', '', 'CONCATENATEX(GENERATE(SELECTCOLUMNS({1, 2}, "n", [Value]), ROW("s", [n] * 10)), [n] & ":" & [s], ",", [n], ASC)', 'GIA TRI', '1:10,2:20', 1e-13),
+    (2, 'b50', '', 'CONCATENATEX(SAMPLE(2, {5, 1, 4, 2, 3}, [Value], ASC), [Value], ",", [Value], ASC)', 'GIA TRI', '1,5', 1e-13),
+    (2, 'b51', '', 'CONCATENATEX(SAMPLE(3, {5, 1, 4, 2, 3}, [Value], DESC), [Value], ",", [Value], ASC)', 'GIA TRI', '1,3,5', 1e-13),
+    (2, 'b52', '', 'COUNTROWS(SAMPLE(10, {1, 2, 3}, [Value], ASC))', 'GIA TRI', '3', 1e-13),
+    (2, 'b53', '', 'COUNTROWS(SAMPLE(0, {1, 2, 3}, [Value], ASC))', 'TRONG', '', 1e-13),
+    (2, 'b54', '', 'CONCATENATEX(FILTER(SELECTCOLUMNS({("a", 1), ("b", 2), ("a", 3)}, "k", [Value1], "v", [Value2]), [v] > 1), [k] & [v], ",", [v], ASC)', 'GIA TRI', 'b2,a3', 1e-13),
+    (2, 'b55', '', 'CONCATENATEX(TOPN(1, SELECTCOLUMNS({("a", 1), ("b", 2), ("a", 3)}, "k", [Value1], "v", [Value2]), [v], ASC), [k] & [v], ",", [v], ASC)', 'GIA TRI', 'a1', 1e-13),
+    (2, 'b56', '', 'CONCATENATEX(UNION(ROW("a", 1), ROW("b", 2)), [a] & "", ",", [a], ASC)', 'GIA TRI', '1,2', 1e-13),
+    (2, 'b57', '', 'SUMX(ADDCOLUMNS(SELECTCOLUMNS({("a", 1), ("b", 2), ("a", 3)}, "k", [Value1], "v", [Value2]), "w", [v] * 10), [w])', 'GIA TRI', '60', 1e-13),
+    (2, 'b58', '', 'COUNTROWS(FILTER(SELECTCOLUMNS({("a", 1), ("b", 2), ("a", 3)}, "k", [Value1], "v", [Value2]), [k] = "A"))', 'GIA TRI', '2', 1e-13),
+    (3, 's01', '', 'NORM.S.DIST(0, TRUE())', 'GIA TRI', '0.5', 1e-12),
+    (3, 's02', '', 'NORM.S.DIST(1, TRUE())', 'GIA TRI', '0.841344746068543', 1e-12),
+    (3, 's03', '', 'NORM.S.DIST(1, FALSE())', 'GIA TRI', '0.241970724519143', 1e-12),
+    (3, 's04', '', 'NORM.S.DIST(-6, TRUE())', 'GIA TRI', '9.86587645037694E-10', 1e-12),
+    (3, 's05', '', 'NORM.S.DIST(8.5, TRUE())', 'GIA TRI', '1', 1e-12),
+    (3, 's06', '', 'NORM.S.DIST(-37, TRUE())', 'GIA TRI', '5.72557122252393E-300', 1e-12),
+    (3, 's07', '', 'NORM.S.DIST(-40, TRUE())', 'GIA TRI', '0', 1e-12),
+    (3, 's08', '', 'NORM.S.DIST(BLANK(), TRUE())', 'GIA TRI', '0.5', 1e-12),
+    (3, 's09', '', 'NORM.S.DIST(0.5, TRUE())', 'GIA TRI', '0.691462461274013', 1e-12),
+    (3, 's10', '', 'NORM.S.DIST(-2.5, TRUE())', 'GIA TRI', '6.20966532577613E-03', 1e-12),
+    (3, 's11', '', 'NORM.DIST(42, 40, 1.5, TRUE())', 'GIA TRI', '0.908788780274132', 1e-12),
+    (3, 's12', '', 'NORM.DIST(42, 40, 1.5, FALSE())', 'GIA TRI', '0.109340049783996', 1e-12),
+    (3, 's13', '', 'NORM.DIST(1, 0, 0, TRUE())', 'LOI', '', 1e-12),
+    (3, 's14', '', 'NORM.DIST(1, 0, -1, TRUE())', 'LOI', '', 1e-12),
+    (3, 's15', '', 'NORM.S.INV(0.908789)', 'GIA TRI', '1.33333467304411', 1e-12),
+    (3, 's16', '', 'NORM.S.INV(0.5)', 'GIA TRI', '0', 1e-12),
+    (3, 's17', '', 'NORM.S.INV(0.001)', 'GIA TRI', '-3.09023230616781', 1e-12),
+    (3, 's18', '', 'NORM.S.INV(0)', 'LOI', '', 1e-12),
+    (3, 's19', '', 'NORM.S.INV(1)', 'LOI', '', 1e-12),
+    (3, 's20', '', 'NORM.S.INV(0.00000000000000000001)', 'GIA TRI', '-9.26234008979841', 1e-12),
+    (3, 's21', '', 'NORM.INV(0.908789, 40, 1.5)', 'GIA TRI', '42.0000020095662', 1e-12),
+    (3, 's22', '', 'NORM.INV(0.5, 40, 0)', 'LOI', '', 1e-12),
+    (3, 's23', '', 'EXPON.DIST(0.2, 10, TRUE())', 'GIA TRI', '0.864664716763387', 1e-12),
+    (3, 's24', '', 'EXPON.DIST(0.2, 10, FALSE())', 'GIA TRI', '1.35335283236613', 1e-12),
+    (3, 's25', '', 'EXPON.DIST(-1, 10, TRUE())', 'LOI', '', 1e-12),
+    (3, 's26', '', 'EXPON.DIST(1, 0, TRUE())', 'LOI', '', 1e-12),
+    (3, 's27', '', 'POISSON.DIST(2, 5, FALSE())', 'GIA TRI', '8.42243374885683E-02', 1e-12),
+    (3, 's28', '', 'POISSON.DIST(2, 5, TRUE())', 'GIA TRI', '0.124652019483081', 1e-12),
+    (3, 's29', '', 'POISSON.DIST(2.9, 5, TRUE())', 'GIA TRI', '0.265025915297362', 1e-12),
+    (3, 's30', '', 'POISSON.DIST(-1, 5, TRUE())', 'LOI', '', 1e-12),
+    (3, 's31', '', 'POISSON.DIST(0, 0, FALSE())', 'GIA TRI', '1', 1e-12),
+    (3, 's32', '', 'POISSON.DIST(100, 90, TRUE())', 'GIA TRI', '0.865099836238712', 1e-12),
+    (3, 's33', '', 'POISSON.DIST(3, -1, TRUE())', 'LOI', '', 1e-12),
+    (3, 's34', '', 'CHISQ.DIST(0.5, 1, TRUE())', 'GIA TRI', '0.520499877813047', 1e-12),
+    (3, 's35', '', 'CHISQ.DIST(2, 3, FALSE())', 'GIA TRI', '0.207553748710297', 1e-12),
+    (3, 's36', '', 'CHISQ.DIST(2, 3, TRUE())', 'GIA TRI', '0.42759329552912', 1e-12),
+    (3, 's37', '', 'CHISQ.DIST(0.5, 1.7, TRUE())', 'GIA TRI', '0.221199216928595', 1e-12),
+    (3, 's38', '', 'CHISQ.DIST(-1, 3, TRUE())', 'LOI', '', 1e-12),
+    (3, 's39', '', 'CHISQ.DIST(0, 2, FALSE())', 'GIA TRI', '0.5', 1e-12),
+    (3, 's40', '', 'CHISQ.DIST.RT(18.307, 10)', 'GIA TRI', '5.00005890913981E-02', 1e-12),
+    (3, 's41', '', 'CHISQ.DIST.RT(1000, 10)', 'GIA TRI', '1.870290720916E-208', 1e-12),
+    (3, 's42', '', 'CHISQ.INV(0.93, 1)', 'GIA TRI', '3.28302028675953', 1e-12),
+    (3, 's43', '', 'CHISQ.INV(0.6, 2)', 'GIA TRI', '1.83258146374831', 1e-12),
+    (3, 's44', '', 'CHISQ.INV(0, 2)', 'GIA TRI', '0', 1e-12),
+    (3, 's45', '', 'CHISQ.INV.RT(0.050001, 10)', 'GIA TRI', '18.3069734569611', 1e-12),
+    (3, 's46', '', 'CHISQ.INV.RT(0.0000000001, 3)', 'GIA TRI', '49.5421559275237', 1e-12),
+    (3, 's47', '', 'BETA.DIST(2, 8, 10, TRUE(), 1, 3)', 'GIA TRI', '0.685470581054687', 1e-12),
+    (3, 's48', '', 'BETA.DIST(2, 8, 10, FALSE(), 1, 3)', 'GIA TRI', '1.4837646484375', 1e-12),
+    (3, 's49', '', 'BETA.DIST(0.5, 2, 3, TRUE())', 'GIA TRI', '0.6875', 1e-12),
+    (3, 's50', '', 'BETA.DIST(0, 2, 3, TRUE())', 'GIA TRI', '0', 1e-12),
+    (3, 's51', '', 'BETA.DIST(1, 2, 3, TRUE())', 'GIA TRI', '1', 1e-12),
+    (3, 's52', '', 'BETA.DIST(0.3, 0.5, 0.5, TRUE())', 'GIA TRI', '0.369010119565545', 1e-12),
+    (3, 's53', '', 'BETA.DIST(1.5, 2, 3, TRUE())', 'LOI', '', 1e-12),
+    (3, 's54', '', 'BETA.DIST(0.999, 200, 2, TRUE())', 'GIA TRI', '0.982378595374363', 1e-12),
+    (3, 's55', '', 'BETA.INV(0.685470581, 8, 10, 1, 3)', 'GIA TRI', '1.99999999996314', 1e-12),
+    (3, 's56', '', 'BETA.INV(0.5, 2, 3)', 'GIA TRI', '0.38572756813239', 1e-12),
+    (3, 's57', '', 'BETA.INV(0, 2, 3)', 'LOI', '', 1e-12),
+    (3, 's58', '', 'BETA.INV(0.99, 0.5, 0.5)', 'GIA TRI', '0.999753280182866', 1e-12),
+    (3, 's59', '', 'T.DIST(60, 1, TRUE())', 'GIA TRI', '0.994695326367377', 1e-12),
+    (3, 's60', '', 'T.DIST(8, 3, FALSE())', 'GIA TRI', '7.36906520946927E-04', 1e-12),
+    (3, 's61', '', 'T.DIST(1.96, 30, TRUE())', 'GIA TRI', '0.970328843551975', 1e-12),
+    (3, 's62', '', 'T.DIST(-1.5, 4, TRUE())', 'GIA TRI', '0.104', 1e-12),
+    (3, 's63', '', 'T.DIST(1, 2.5, TRUE())', 'GIA TRI', '0.804498890522115', 1e-12),
+    (3, 's64', '', 'T.DIST(1, 0, TRUE())', 'LOI', '', 1e-12),
+    (3, 's65', '', 'T.DIST.2T(1.959999998, 60)', 'GIA TRI', '0.054644929975921', 1e-12),
+    (3, 's66', '', 'T.DIST.2T(-1, 60)', 'LOI', '', 1e-12),
+    (3, 's67', '', 'T.DIST.RT(1.959999998, 60)', 'GIA TRI', '2.73224649879605E-02', 1e-12),
+    (3, 's68', '', 'T.DIST.RT(50, 2)', 'GIA TRI', '1.9988007994404E-04', 1e-12),
+    (3, 's69', '', 'T.INV(0.75, 2)', 'GIA TRI', '0.816496580927726', 1e-12),
+    (3, 's70', '', 'T.INV(0.001, 1)', 'GIA TRI', '-318.30883898555', 1e-12),
+    (3, 's71', '', 'T.INV(0.5, 10)', 'GIA TRI', '0', 1e-12),
+    (3, 's72', '', 'T.INV.2T(0.546449, 60)', 'GIA TRI', '0.606533075825759', 1e-12),
+    (3, 's73', '', 'T.INV.2T(1.5, 60)', 'GIA TRI', '-0.678600720648139', 1e-12),
+    (3, 's74', '', 'CONFIDENCE.NORM(0.05, 2.5, 50)', 'GIA TRI', '0.692951912174839', 1e-12),
+    (3, 's75', '', 'CONFIDENCE.NORM(0.05, 2.5, 0.5)', 'GIA TRI', '4.89990996135013', 1e-12),
+    (3, 's76', '', 'CONFIDENCE.T(0.05, 1, 50)', 'GIA TRI', '0.28419685549573', 1e-12),
+    (3, 's77', '', 'CONFIDENCE.T(0.05, 1, 1)', 'LOI', '', 1e-12),
+    (3, 's78', '', 'CONFIDENCE.T(0.05, 1, 2.9)', 'GIA TRI', '2.48413771175033', 1e-12),
+    (3, 's79', '', 'T.DIST(1, 1000000, TRUE())', 'GIA TRI', '0.841344625083211', 1e-12),
+    (3, 's80', '', 'CHISQ.DIST(30, 25, TRUE())', 'GIA TRI', '0.775710995165596', 1e-12),
+    (3, 's81', '', 'CHISQ.INV(0.999999, 300)', 'GIA TRI', '431.141357722426', 1e-12),
+    (3, 's82', '', 'BETA.INV(0.00000001, 5, 2)', 'GIA TRI', '1.76057096124243E-02', 1e-12),
+    (3, 's83', '', 'POISSON.DIST(0, 3, TRUE())', 'GIA TRI', '4.97870683678639E-02', 1e-12),
+    (4, 'c01', 'P', 'COUNT(ProbeT[n])', 'GIA TRI', '5', 1e-13),
+    (4, 'c02', 'P', 'COUNTA(ProbeT[n])', 'GIA TRI', '5', 1e-13),
+    (4, 'c03', 'P', 'COUNTA(ProbeT[t])', 'GIA TRI', '5', 1e-13),
+    (4, 'c04', 'P', 'COUNTA(ProbeT[b])', 'GIA TRI', '5', 1e-13),
+    (4, 'c05', 'P', 'COUNTBLANK(ProbeT[n])', 'GIA TRI', '1', 1e-13),
+    (4, 'c06', 'P', 'COUNTBLANK(ProbeT[t])', 'GIA TRI', '2', 1e-13),
+    (4, 'c07', 'P', 'COUNTROWS(ProbeT)', 'GIA TRI', '6', 1e-13),
+    (4, 'c08', 'P', 'DISTINCTCOUNT(ProbeT[n])', 'GIA TRI', '4', 1e-13),
+    (4, 'c09', 'P', 'DISTINCTCOUNTNOBLANK(ProbeT[n])', 'GIA TRI', '3', 1e-13),
+    (4, 'c10', 'P', 'DISTINCTCOUNT(ProbeT[t])', 'GIA TRI', '4', 1e-13),
+    (4, 'c11', 'P', 'APPROXIMATEDISTINCTCOUNT(ProbeT[n])', 'DUNG', '', 1e-13),
+    (4, 'c12', 'P', 'AVERAGE(ProbeT[n])', 'GIA TRI', '2.6', 1e-13),
+    (4, 'c13', 'P', 'AVERAGEA(ProbeT[n])', 'GIA TRI', '2.6', 1e-13),
+    (4, 'c14', 'P', 'AVERAGEA(ProbeT[b])', 'GIA TRI', '0.6', 1e-13),
+    (4, 'c15', 'P', 'AVERAGEA(ProbeT[t])', 'GIA TRI', '0', 1e-13),
+    (4, 'c16', 'P', 'MAXA(ProbeT[b])', 'GIA TRI', '1', 1e-13),
+    (4, 'c17', 'P', 'MINA(ProbeT[b])', 'GIA TRI', '0', 1e-13),
+    (4, 'c18', 'P', 'MINA(ProbeT[n])', 'GIA TRI', '1', 1e-13),
+    (4, 'c19', 'P', 'MAX(ProbeT[t])', 'GIA TRI', 'y', 1e-13),
+    (4, 'c20', 'P', 'MIN(ProbeT[t])', 'GIA TRI', '', 1e-13),
+    (4, 'c21', 'P', 'MIN(ProbeT[d])', 'NGAY', '2026-01-01 00:00:00|1/1/2026', 1e-13),
+    (4, 'c22', 'P', 'MAX(ProbeT[d])', 'NGAY', '2026-01-05 00:00:00|1/5/2026', 1e-13),
+    (4, 'c23', 'P', 'PRODUCT(ProbeT[n])', 'GIA TRI', '48', 1e-13),
+    (4, 'c24', 'P', 'MEDIAN(ProbeT[n])', 'GIA TRI', '3', 1e-13),
+    (4, 'c25', 'P', 'MEDIAN(ProbeT[d])', 'LOI', '', 1e-13),
+    (4, 'c26', 'P', 'PERCENTILE.INC(ProbeT[n], 0.3)', 'GIA TRI', '1.4', 1e-13),
+    (4, 'c27', 'P', 'PERCENTILE.EXC(ProbeT[n], 0.3)', 'GIA TRI', '1', 1e-13),
+    (4, 'c28', 'P', 'PERCENTILE.EXC(ProbeT[n], 0.1)', 'LOI', '', 1e-13),
+    (4, 'c29', 'P', 'STDEV.P(ProbeT[n])', 'GIA TRI', '1.35646599662505', 1e-13),
+    (4, 'c30', 'P', 'STDEV.S(ProbeT[n])', 'GIA TRI', '1.51657508881031', 1e-13),
+    (4, 'c31', 'P', 'VAR.P(ProbeT[n])', 'GIA TRI', '1.84', 1e-13),
+    (4, 'c32', 'P', 'VAR.S(ProbeT[n])', 'GIA TRI', '2.3', 1e-13),
+    (4, 'c33', 'P', 'GEOMEAN(ProbeT[n])', 'GIA TRI', '2.1689435423954', 1e-13),
+    (4, 'c34', 'P', 'RANK.EQ(4, ProbeT[n])', 'GIA TRI', '1', 1e-13),
+    (4, 'c35', 'P', 'RANK.EQ(3, ProbeT[n])', 'GIA TRI', '3', 1e-13),
+    (4, 'c36', 'P', 'RANK.EQ(1, ProbeT[n], 1)', 'GIA TRI', '1', 1e-13),
+    (4, 'c37', 'P', 'RANK.EQ(2, ProbeT[n])', 'TRONG', '', 1e-13),
+    (4, 'c38', 'P', 'RANK.EQ(BLANK(), ProbeT[n])', 'TRONG', '', 1e-13),
+    (4, 'c39', 'P', 'RANK.EQ(4, ProbeT[n], 1)', 'GIA TRI', '4', 1e-13),
+    (4, 'c40', 'P', 'COUNTROWS(VALUES(ProbeT[k]))', 'GIA TRI', '3', 1e-13),
+    (4, 'c41', 'P', 'COUNTROWS(DISTINCT(ProbeT))', 'GIA TRI', '5', 1e-13),
+    (4, 'c42', 'P', 'CONCATENATEX(VALUES(ProbeT[t]), IF(ISBLANK(ProbeT[t]), "B", "<" & ProbeT[t] & ">"), ",", ProbeT[t], ASC)', 'GIA TRI', 'B,<>,<x>,<y>', 1e-13),
+    (4, 'c43', 'P', 'CONCATENATEX(SUMMARIZE(ProbeT, ProbeT[k], "s", SUM(ProbeT[n])), ProbeT[k] & ":" & [s], ",", ProbeT[k], ASC)', 'GIA TRI', 'a:5,b:4,c:4', 1e-13),
+    (4, 'c44', 'P', 'CONCATENATEX(GROUPBY(ProbeT, ProbeT[k], "s", SUMX(CURRENTGROUP(), ProbeT[n])), ProbeT[k] & ":" & [s], ",", ProbeT[k], ASC)', 'GIA TRI', 'a:5,b:4,c:4', 1e-13),
+    (4, 'c45', 'P', 'CONCATENATEX(GROUPBY(ProbeT, ProbeT[k], "c", COUNTX(CURRENTGROUP(), ProbeT[t])), ProbeT[k] & ":" & [c], ",", ProbeT[k], ASC)', 'GIA TRI', 'a:2,b:2,c:1', 1e-13),
+    (4, 'c46', 'P', 'SUMX(ProbeT, CALCULATE(SUM(ProbeT[n])))', 'GIA TRI', '15', 1e-13),
+    (4, 'c47', 'P', 'SUMX(VALUES(ProbeT[k]), CALCULATE(SUM(ProbeT[n])))', 'GIA TRI', '13', 1e-13),
+    (4, 'c48', 'P', 'COUNTROWS(FILTER(ProbeT, CALCULATE(COUNTROWS(ProbeT)) > 1))', 'GIA TRI', '2', 1e-13),
+    (4, 'c49', 'P', 'SUMX(ProbeT, COUNTROWS(FILTER(ProbeT, ProbeT[n] < EARLIER(ProbeT[n]))))', 'GIA TRI', '13', 1e-13),
+    (4, 'c50', 'P', 'CONCATENATEX(ProbeT, RANKX(ProbeT, ProbeT[n]), ",", ProbeT[n], ASC)', 'GIA TRI', '6,4,4,3,1,1', 1e-13),
+    (4, 'c51', 'P', 'CONCATENATEX(ProbeT, RANKX(ProbeT, ProbeT[n], , ASC, DENSE), ",", ProbeT[n], ASC)', 'GIA TRI', '1,2,2,3,4,4', 1e-13),
+    (4, 'c52', 'P', 'CONCATENATEX(TOPN(1, ProbeT, ProbeT[n]), ProbeT[k], ",", ProbeT[k], ASC)', 'GIA TRI', 'b,c', 1e-13),
+    (4, 'c53', 'P', 'CALCULATE(SUM(ProbeT[n]), TREATAS({"a", "c"}, ProbeT[k]))', 'GIA TRI', '9', 1e-13),
+    (4, 'c54', 'P', 'CALCULATE(COUNTROWS(FILTERS(ProbeT[k])), ProbeT[k] = "a")', 'GIA TRI', '1', 1e-13),
+    (4, 'c55', 'P', 'COUNTROWS(FILTERS(ProbeT[k]))', 'GIA TRI', '3', 1e-13),
+    (4, 'c56', 'P', 'CALCULATE(HASONEVALUE(ProbeT[k]), ProbeT[k] = "a")', 'GIA TRI', 'TRUE', 1e-13),
+    (4, 'c57', 'P', 'HASONEVALUE(ProbeT[k])', 'GIA TRI', 'FALSE', 1e-13),
+    (4, 'c58', 'P', 'CALCULATE(HASONEVALUE(ProbeT[k]), ProbeT[n] = 3)', 'GIA TRI', 'TRUE', 1e-13),
+    (4, 'c59', 'P', 'CALCULATE(HASONEFILTER(ProbeT[k]), ProbeT[n] = 3)', 'GIA TRI', 'FALSE', 1e-13),
+    (4, 'c60', 'P', 'CALCULATE(ISCROSSFILTERED(ProbeT[k]), ProbeT[n] = 3)', 'GIA TRI', 'TRUE', 1e-13),
+    (4, 'c61', 'P', 'CALCULATE(ISFILTERED(ProbeT[k]), ProbeT[n] = 3)', 'GIA TRI', 'FALSE', 1e-13),
+    (4, 'c62', 'P', 'ISEMPTY(FILTER(ProbeT, ProbeT[n] > 10))', 'GIA TRI', 'TRUE', 1e-13),
+    (4, 'c63', 'P', 'CONTAINS(ProbeT, ProbeT[k], "b", ProbeT[n], 4)', 'GIA TRI', 'TRUE', 1e-13),
+    (4, 'c64', 'P', 'CONTAINS(ProbeT, ProbeT[n], 0)', 'GIA TRI', 'FALSE', 1e-13),
+    (4, 'c65', 'P', 'CALCULATE(COUNTROWS(ProbeT), CALCULATETABLE(VALUES(ProbeT[k]), ProbeT[n] = 3))', 'GIA TRI', '3', 1e-13),
+    (4, 'c66', 'P', 'COUNTROWS(CALCULATETABLE(ProbeT, ProbeT[k] = "b"))', 'GIA TRI', '2', 1e-13),
+    (4, 'c67', 'P', 'CONCATENATEX(EXCEPT(VALUES(ProbeT[k]), {"a"}), ProbeT[k], ",", ProbeT[k], ASC)', 'GIA TRI', 'b,c', 1e-13),
+    (4, 'c68', 'P', 'COUNTROWS(ALLNOBLANKROW(ProbeT[k]))', 'GIA TRI', '3', 1e-13),
+    (4, 'c69', 'P', 'CONCATENATEX(SAMPLE(2, ProbeT, ProbeT[n], ASC), ProbeT[n] & "", ",", ProbeT[n], ASC)', 'GIA TRI', ',4', 1e-13),
+    (4, 'c70', 'P', 'COUNTROWS(ALL(ProbeT[t]))', 'GIA TRI', '4', 1e-13),
+    (4, 'c71', 'P', 'SUMX(ADDCOLUMNS(VALUES(ProbeT[k]), "s", CALCULATE(SUM(ProbeT[n]))), [s])', 'GIA TRI', '13', 1e-13),
+    (4, 'c72', 'P', 'AVERAGEX(SUMMARIZE(ProbeT, ProbeT[k], ProbeT[t]), CALCULATE(COUNTROWS(ProbeT)))', 'GIA TRI', '1.2', 1e-13),
+    (4, 'c73', 'P', 'CONCATENATEX(ADDCOLUMNS(SUMMARIZE(ProbeT, ProbeT[k]), "r", RANKX(SUMMARIZE(ProbeT, ProbeT[k]), CALCULATE(SUM(ProbeT[n])))), ProbeT[k] & [r], ",", ProbeT[k], ASC)', 'GIA TRI', 'a1,b2,c2', 1e-13),
+    (4, 'c74', 'P', 'CALCULATE(SUM(ProbeT[n]), ProbeT[t] = "")', 'GIA TRI', '7', 1e-13),
+    (4, 'c75', 'P', 'CALCULATE(SUM(ProbeT[n]), ISBLANK(ProbeT[t]))', 'GIA TRI', '3', 1e-13),
+    (4, 'c76', 'P', 'CALCULATE(COUNTROWS(ProbeT), ProbeT[t] IN {"x", BLANK()})', 'GIA TRI', '4', 1e-13),
+    (4, 'c77', 'P', 'MAXX(ProbeT, CALCULATE(SUM(ProbeT[n]), ALL(ProbeT)))', 'GIA TRI', '13', 1e-13),
+    (4, 'c78', 'P', 'SUMX(FILTER(VALUES(ProbeT[k]), CALCULATE(SUM(ProbeT[n])) > 4), CALCULATE(COUNTROWS(ProbeT)))', 'GIA TRI', '3', 1e-13),
+    (4, 'c79', 'P', 'SUMX(ProbeT, SUMX(FILTER(ProbeT, ProbeT[k] = EARLIER(ProbeT[k])), ProbeT[n]))', 'GIA TRI', '27', 1e-13),
+    (4, 'c80', 'P', 'SUMX(VALUES(ProbeT[k]), SUMX(VALUES(ProbeT[t]), CALCULATE(COUNTROWS(ProbeT))))', 'GIA TRI', '6', 1e-13),
+    (4, 'c81', 'P', 'COUNTROWS(SELECTCOLUMNS(ProbeT, "k", ProbeT[k]))', 'GIA TRI', '6', 1e-13),
+    (4, 'c82', 'P', 'CALCULATE(SUM(ProbeT[n]), SELECTCOLUMNS(FILTER(ProbeT, ProbeT[n] = 3), "k", ProbeT[k]))', 'GIA TRI', '5', 1e-13),
+    (5, 'v01', 'P', 'SUMX(ProbeT, [m])', 'GIA TRI', '15', 1e-13),
+    (5, 'v02', 'P', 'SUMX(VALUES(ProbeT[k]), [m])', 'GIA TRI', '13', 1e-13),
+    (5, 'v03', 'P', 'COUNTROWS(FILTER(ProbeT, [m] > 2))', 'GIA TRI', '3', 1e-13),
+    (5, 'v04', 'P', 'CONCATENATEX(SUMMARIZECOLUMNS(ProbeT[k], "s", [m]), ProbeT[k] & ":" & [s], ",", ProbeT[k], ASC)', 'GIA TRI', 'a:5,b:4,c:4', 1e-13),
+    (5, 'v05', 'P', 'CONCATENATEX(SUMMARIZECOLUMNS(ProbeT[k], "s", CALCULATE([m], ProbeT[n] > 3)), ProbeT[k] & ":" & [s], ",", ProbeT[k], ASC)', 'GIA TRI', 'b:4,c:4', 1e-13),
+    (5, 'v06', 'P', 'COUNTROWS(SUMMARIZECOLUMNS(ProbeT[k], "s", IGNORE(CALCULATE([m], ProbeT[n] > 3))))', 'GIA TRI', '3', 1e-13),
+    (5, 'v07', 'P', 'COUNTROWS(SUMMARIZECOLUMNS(ProbeT[k], "s", CALCULATE([m], ProbeT[n] > 3), "c", COUNTROWS(ProbeT)))', 'GIA TRI', '3', 1e-13),
+    (5, 'v08', 'P', 'CONCATENATEX(SUMMARIZECOLUMNS(ProbeT[k], TREATAS({"a", "b"}, ProbeT[k]), "p", DIVIDE([m], CALCULATE([m], ALLSELECTED(ProbeT[k])))), ProbeT[k] & ":" & FORMAT([p], "0.0000"), ",", ProbeT[k], ASC)', 'GIA TRI', 'a:0.5556,b:0.4444', 1e-13),
+    (5, 'v09', 'P', 'CONCATENATEX(SUMMARIZECOLUMNS(ProbeT[k], TREATAS({"a", "b"}, ProbeT[k]), "p", DIVIDE([m], CALCULATE([m], ALL(ProbeT[k])))), ProbeT[k] & ":" & FORMAT([p], "0.0000"), ",", ProbeT[k], ASC)', 'GIA TRI', 'a:0.3846,b:0.3077', 1e-13),
+    (5, 'v10', 'P', 'CONCATENATEX(SUMMARIZECOLUMNS(ProbeT[k], TREATAS({"a", "b"}, ProbeT[k]), "x", CALCULATE([m], ALLSELECTED())), ProbeT[k] & ":" & [x], ",", ProbeT[k], ASC)', 'GIA TRI', 'a:9,b:9', 1e-13),
+    (5, 'v11', 'P', 'CONCATENATEX(SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(ProbeT[k], "tot"), "s", [m]), ProbeT[k] & ":" & [s] & ":" & [tot], ",", [tot], ASC, ProbeT[k], ASC)', 'GIA TRI', 'a:5:FALSE,b:4:FALSE,c:4:FALSE,:13:TRUE', 1e-13),
+    (5, 'v12', 'P', 'CONCATENATEX(SUMMARIZE(ProbeT, ROLLUP(ProbeT[k]), "s", [m], "st", ISSUBTOTAL(ProbeT[k])), ProbeT[k] & ":" & [s] & ":" & [st], ",", [st], ASC, ProbeT[k], ASC)', 'GIA TRI', 'a:5:FALSE,b:4:FALSE,c:4:FALSE,:13:TRUE', 1e-13),
+    (5, 'v13', 'P', 'CONCATENATEX(SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(ProbeT[k], "tot"), "i", IF(ISINSCOPE(ProbeT[k]), 1, 0)), ProbeT[k] & ":" & [i], ",", [tot], ASC, ProbeT[k], ASC)', 'GIA TRI', 'a:1,b:1,c:1,:0', 1e-13),
+    (5, 'v14', 'P', 'COUNTROWS(ADDMISSINGITEMS(ProbeT[k], SUMMARIZECOLUMNS(ProbeT[k], "s", CALCULATE([m], ProbeT[n] > 3)), ProbeT[k]))', 'GIA TRI', '3', 1e-13),
+    (5, 'v15', 'P', 'MAXX(SUMMARIZECOLUMNS(ProbeT[k], "s", [m]), [s])', 'GIA TRI', '5', 1e-13),
+    (5, 'v16', 'P', 'CALCULATE([m], ALLSELECTED(ProbeT))', 'GIA TRI', '13', 1e-13),
+    (5, 'v17', 'P', 'CONCATENATEX(SUMMARIZECOLUMNS(ProbeT[k], "r", RANKX(ALL(ProbeT[k]), [m])), ProbeT[k] & [r], ",", ProbeT[k], ASC)', 'GIA TRI', 'a1,b2,c2', 1e-13),
+    (5, 'v18', 'P', 'CONCATENATEX(SUMMARIZECOLUMNS(ProbeT[k], ProbeT[t], "s", [m]), ProbeT[k] & "|" & ProbeT[t] & ":" & [s], ",", ProbeT[k], ASC, ProbeT[t], ASC)', 'GIA TRI', 'a|:3,a|x:2,b|:4,c|x:4', 1e-13),
+    (5, 'v19', 'P', 'CALCULATE(CALCULATE([m], ALLCROSSFILTERED(ProbeT)), ProbeT[k] = "a")', 'GIA TRI', '13', 1e-13),
+    (5, 'v20', 'P', 'CONCATENATEX(SUMMARIZECOLUMNS(ProbeT[k], "h", IF(HASONEFILTER(ProbeT[k]), 1, 0) + IF(ISFILTERED(ProbeT[k]), 10, 0) + IF(HASONEVALUE(ProbeT[k]), 100, 0)), ProbeT[k] & ":" & [h], ",", ProbeT[k], ASC)', 'GIA TRI', 'a:111,b:111,c:111', 1e-13),
+    (5, 'v21', 'P', 'AVERAGEX(VALUES(ProbeT[k]), [m])', 'GIA TRI', '4.33333333333333', 1e-13),
+    (5, 'v22', 'P', 'CONCATENATEX(VALUES(ProbeT[k]), ProbeT[k] & "=" & [m], ",", [m], DESC, ProbeT[k], ASC)', 'GIA TRI', 'a=5,b=4,c=4', 1e-13),
+    (5, 'v23', 'P', 'RANKX(ALL(ProbeT[k]), [m], 4)', 'GIA TRI', '2', 1e-13),
+    (5, 'v24', 'P', 'CONCATENATEX(SUMMARIZECOLUMNS(ProbeT[k], KEEPFILTERS(FILTER(ALL(ProbeT[n]), ProbeT[n] > 1)), "s", [m]), ProbeT[k] & ":" & [s], ",", ProbeT[k], ASC)', 'GIA TRI', 'a:3,b:4,c:4', 1e-13),
+    (5, 'v25', 'P', 'CONCATENATEX(SUMMARIZECOLUMNS(ProbeT[k], FILTER(ALL(ProbeT[n]), ProbeT[n] > 1), "x", CALCULATE([m], ALLSELECTED(ProbeT[n]))), ProbeT[k] & ":" & [x], ",", ProbeT[k], ASC)', 'GIA TRI', 'a:3,b:4,c:4', 1e-13),
+    (6, 'r01', '', 'CONCATENATEX(UNION({1}, {"a"}), [Value] & "", ",", [Value] & "", ASC)', 'GIA TRI', '1,a', 1e-13),
+    (6, 'r02', '', 'CONTAINS({1, 2}, [Value], "2")', 'LOI', '', 1e-13),
+    (6, 'r03', '', '"2" IN {2}', 'LOI', '', 1e-13),
+    (6, 'r04', '', 'BLANK() IN {0}', 'GIA TRI', 'FALSE', 1e-13),
+    (6, 'r05', '', '0 IN {BLANK()}', 'GIA TRI', 'FALSE', 1e-13),
+    (6, 'r06', '', 'CONTAINSROW({"a"}, "A")', 'GIA TRI', 'TRUE', 1e-13),
+    (6, 'r07', '', '"A" IN {"a"}', 'GIA TRI', 'TRUE', 1e-13),
+    (6, 'r08', '', 'CONTAINS({0}, [Value], BLANK())', 'GIA TRI', 'FALSE', 1e-13),
+    (6, 'r09', '', 'COUNTROWS(DATATABLE("n", INTEGER, "t", STRING, {{1, BLANK()}, {2, "b"}}))', 'GIA TRI', '2', 1e-13),
+    (6, 'r10', '', 'CONCATENATEX(GROUPBY({("a", 1), ("a", 2), ("b", 5)}, [Value1], "s", SUMX(CURRENTGROUP(), [Value2])), [Value1] & ":" & [s], ",", [Value1], ASC)', 'GIA TRI', 'a:3,b:5', 1e-13),
+    (6, 'r11', '', 'CONCATENATEX(SUMMARIZE({("a", 1), ("a", 2), ("b", 5)}, [Value1]), [Value1], ",", [Value1], ASC)', 'GIA TRI', 'a,b', 1e-13),
+    (6, 'r12', '', 'AVERAGEX({"a", "b"}, [Value])', 'LOI', '', 1e-13),
+    (6, 'r13', '', 'SUMX({"1", "2"}, [Value])', 'LOI', '', 1e-13),
+    (6, 'r14', '', 'MINX({TRUE(), FALSE()}, [Value])', 'LOI', '', 1e-13),
+    (6, 'r15', '', 'CONCATENATEX({1, 2}, [Value])', 'GIA TRI', '12', 1e-13),
+    (6, 'r16', '', 'PRODUCTX({"2", "3"}, [Value])', 'LOI', '', 1e-13),
+    (6, 'r17', '', 'COUNTX({TRUE(), FALSE(), BLANK()}, [Value])', 'LOI', '', 1e-13),
+    (6, 'r18', '', 'COUNTAX({TRUE(), FALSE(), BLANK()}, [Value])', 'GIA TRI', '2', 1e-13),
+    (6, 'r19', '', 'MAXX({DATE(2026, 1, 1), BLANK()}, [Value])', 'NGAY', '2026-01-01 00:00:00|1/1/2026', 1e-13),
+    (6, 'r20', '', 'SUMX(SELECTCOLUMNS({("a", 1), ("b", 2)}, "k", [Value1], "v", [Value2]), [v] * ([k] = "a"))', 'GIA TRI', '1', 1e-13),
+    (6, 'r21', '', 'COUNTROWS(DISTINCT({TRUE(), 1}))', 'GIA TRI', '1', 1e-13),
+    (6, 'r22', '', 'MAXX({1, "a"}, [Value])', 'GIA TRI', 'a', 1e-13),
+    (6, 'r23', '', '1 IN {"1"}', 'LOI', '', 1e-13),
+    (6, 'r24', '', 'CONTAINSROW({DATE(2026, 1, 1)}, "2026-01-01")', 'LOI', '', 1e-13),
+    (6, 'r25', '', 'CONVERT("1/2/2026", DATETIME)', 'NGAY', '2026-01-02 00:00:00|1/2/2026', 1e-13),
+    (6, 'r26', '', 'RANKX({"b", "a", "c"}, [Value], "B")', 'GIA TRI', '2', 1e-13),
+    (6, 'r27', '', 'COUNTROWS(FILTER(DATATABLE("b", BOOLEAN, {{TRUE}, {FALSE}}), [b]))', 'GIA TRI', '1', 1e-13),
+    (6, 'r28', '', 'SUMX(DATATABLE("i", INTEGER, {{1.6}}), [i])', 'GIA TRI', '2', 1e-13),
+    (6, 'r29', '', 'NORM.S.DIST("1", TRUE())', 'GIA TRI', '0.841344746068543', 1e-13),
+    (6, 'r30', 'P', 'COUNTROWS(NATURALINNERJOIN(SUMMARIZE(ProbeT, ProbeT[k]), SUMMARIZE(FILTER(ProbeT, ProbeT[n] > 3), ProbeT[k], ProbeT[t])))', 'GIA TRI', '2', 1e-13),
+    (6, 'r31', 'P', 'COUNTROWS(NATURALLEFTOUTERJOIN(SUMMARIZE(ProbeT, ProbeT[k]), SUMMARIZE(FILTER(ProbeT, ProbeT[n] > 3), ProbeT[k], ProbeT[t])))', 'GIA TRI', '3', 1e-13),
+    (6, 'r32', 'P', 'CONCATENATEX(SUBSTITUTEWITHINDEX(SUMMARIZE(ProbeT, ProbeT[k], ProbeT[t]), "i", SUMMARIZE(ProbeT, ProbeT[k]), ProbeT[k], ASC), [i] & "", ",", [i], ASC)', 'GIA TRI', '0,0,1,1,2', 1e-13),
+    (7, 'g01', 'P', 'MEDIANX(ProbeT, ProbeT[n])', 'GIA TRI', '2', 1e-13),
+    (7, 'g02', 'P', 'MEDIANX(ProbeT, ProbeT[n] * 1)', 'GIA TRI', '2', 1e-13),
+    (7, 'g03', '', 'MEDIANX({1.5, 3, 2, BLANK()}, [Value])', 'GIA TRI', '1.75', 1e-13),
+    (7, 'g04', 'P', 'MEDIANX(ProbeT, IF(ProbeT[k] = "b", BLANK(), ProbeT[n]))', 'GIA TRI', '1', 1e-13),
+    (7, 'g05', 'P', 'PERCENTILEX.INC(ProbeT, ProbeT[n], 0.3)', 'GIA TRI', '1', 1e-13),
+    (7, 'g06', 'P', 'PERCENTILE.INC(ProbeT[n], 0)', 'GIA TRI', '1', 1e-13),
+    (7, 'g07', 'P', 'PERCENTILEX.INC(Tn, Tn[v], 1)', 'GIA TRI', '10', 1e-13),
+    (7, 'g08', 'P', 'PERCENTILEX.EXC(Tn, Tn[v], 0.2)', 'GIA TRI', '2.2', 1e-13),
+    (7, 'g09', 'P', 'PERCENTILEX.INC(FILTER(Tn, FALSE()), Tn[v], 1.5)', 'TRONG', '', 1e-13),
+    (7, 'g10', 'P', 'PERCENTILEX.EXC(FILTER(Tn, FALSE()), Tn[v], 0.01)', 'TRONG', '', 1e-13),
+    (7, 'g11', 'P', 'PERCENTILEX.INC(Tn, Tn[v], BLANK())', 'GIA TRI', '1', 1e-13),
+    (7, 'g12', '', 'AVERAGEX({BLANK()}, [Value])', 'TRONG', '', 1e-13),
+    (7, 'g13', '', 'MINX({BLANK()}, [Value])', 'TRONG', '', 1e-13),
+    (7, 'g14', 'P', 'MAXX(ProbeT, IF(ProbeT[k] = "b", BLANK(), -ProbeT[n]))', 'GIA TRI', '-1', 1e-13),
+    (7, 'g15', '', 'GEOMEANX({BLANK()}, [Value])', 'TRONG', '', 1e-13),
+    (7, 'g16', '', 'GEOMEANX({0, -1}, [Value])', 'GIA TRI', '0', 1e-13),
+    (7, 'g17', 'P', 'GEOMEAN(Tn[v])', 'GIA TRI', '4.52872868811677', 1e-13),
+    (7, 'g18', '', 'STDEVX.S({BLANK()}, [Value])', 'TRONG', '', 1e-13),
+    (7, 'g19', '', 'STDEVX.S({5, BLANK()}, [Value])', 'GIA TRI', '-nan(ind)', 1e-13),
+    (7, 'g20', '', 'VARX.S({5, BLANK()}, [Value])', 'GIA TRI', '-nan(ind)', 1e-13),
+    (7, 'g21', '', 'PRODUCTX({0, 3}, [Value])', 'GIA TRI', '0', 1e-13),
+    (7, 'g22', '', 'COUNTX({BLANK()}, [Value])', 'TRONG', '', 1e-13),
+    (7, 'g23', '', 'COUNTAX({BLANK()}, [Value])', 'TRONG', '', 1e-13),
+    (7, 'g24', 'P', 'COUNTX(ProbeT, ProbeT[t])', 'GIA TRI', '5', 1e-13),
+    (7, 'g25', 'P', 'COUNTAX(ProbeT, ProbeT[b])', 'GIA TRI', '5', 1e-13),
+    (7, 'g26', 'P', 'COUNTX(ProbeT, ProbeT[d])', 'GIA TRI', '5', 1e-13),
+    (7, 'g27', 'P', 'COUNTBLANK(Tn[v])', 'TRONG', '', 1e-13),
+    (7, 'g28', 'P', 'CALCULATE(COUNTBLANK(ProbeT[n]), ProbeT[k] = "zz")', 'TRONG', '', 1e-13),
+    (7, 'g29', 'P', 'COUNTBLANK(ProbeT[b])', 'GIA TRI', '1', 1e-13),
+    (7, 'g30', 'P', 'COUNTBLANK(ProbeT[d])', 'GIA TRI', '1', 1e-13),
+    (7, 'g31', 'P', 'CALCULATE(COUNT(ProbeT[n]), ProbeT[k] = "zz")', 'TRONG', '', 1e-13),
+    (7, 'g32', 'P', 'CALCULATE(DISTINCTCOUNT(ProbeT[n]), ProbeT[k] = "zz")', 'TRONG', '', 1e-13),
+    (7, 'g33', 'P', 'CALCULATE(DISTINCTCOUNTNOBLANK(ProbeT[n]), ProbeT[k] = "zz")', 'TRONG', '', 1e-13),
+    (7, 'g34', 'P', 'CALCULATE(COUNTA(ProbeT[t]), ProbeT[k] = "zz")', 'TRONG', '', 1e-13),
+    (7, 'g35', 'P', 'CALCULATE(DISTINCTCOUNT(ProbeT[n]), ProbeT[k] = "b", ProbeT[t] = "y")', 'GIA TRI', '1', 1e-13),
+    (7, 'g36', 'P', 'DISTINCTCOUNT(Tc[t])', 'GIA TRI', '2', 1e-13),
+    (7, 'g37', 'P', 'COUNTA(ProbeT[d])', 'GIA TRI', '5', 1e-13),
+    (7, 'g38', 'P', 'CALCULATE(AVERAGEA(ProbeT[b]), ProbeT[k] = "zz")', 'TRONG', '', 1e-13),
+    (7, 'g39', 'P', 'CALCULATE(PRODUCT(ProbeT[n]), ProbeT[k] = "zz")', 'TRONG', '', 1e-13),
+    (7, 'g40', 'P', 'CALCULATE(MEDIAN(ProbeT[n]), ProbeT[k] = "b")', 'GIA TRI', '4', 1e-13),
+    (7, 'g41', 'P', 'CALCULATE(STDEV.S(ProbeT[n]), ProbeT[k] = "b")', 'GIA TRI', '-nan(ind)', 1e-13),
+    (7, 'g42', 'P', 'CALCULATE(GEOMEAN(ProbeT[n]), ProbeT[k] = "zz")', 'TRONG', '', 1e-13),
+    (7, 'g43', 'P', 'CALCULATE(MEDIAN(ProbeT[n]), ProbeT[t] = "y")', 'TRONG', '', 1e-13),
+    (7, 'g44', 'P', 'CALCULATE(VAR.P(ProbeT[n]), ProbeT[t] = "y")', 'TRONG', '', 1e-13),
+    (7, 'g45', 'P', 'PERCENTILEX.EXC(Tn, Tn[v], 0.5)', 'GIA TRI', '5.5', 1e-13),
+    (7, 'g46', 'P', 'PERCENTILE.EXC(Tn[v], 0.95)', 'LOI', '', 1e-13),
+    (7, 'g47', 'P', 'PERCENTILEX.EXC(Tn, Tn[v], 0.05)', 'LOI', '', 1e-13),
+    (7, 'g48', 'P', 'PERCENTILEX.EXC(Tn, Tn[v], BLANK())', 'LOI', '', 1e-13),
+    (7, 'g49', 'P', 'PERCENTILEX.INC(Tn, Tn[v], -0.1)', 'LOI', '', 1e-13),
+    (7, 'g50', 'P', 'PERCENTILEX.INC(Tn, Tn[v], MAX(Tn[v]))', 'LOI', '', 1e-13),
+    (7, 'g51', 'P', 'PERCENTILE.INC(Tn[v], MAX(Tn[v]))', 'LOI', '', 1e-13),
+    (7, 'h01', 'P', 'MAXX(Tc, Tc[t])', 'HOA THUONG', 'b', 1e-13),
+    (7, 'h02', 'P', 'MINX(Tc, Tc[t])', 'HOA THUONG', 'A', 1e-13),
+    (7, 'h03', 'P', 'MAX(Tc[t])', 'HOA THUONG', 'b', 1e-13),
+    (7, 'h04', '', 'MAXX({"A", "a"}, [Value])', 'HOA THUONG', 'A', 1e-13),
+    (7, 'h05', '', 'MINX({"B", "b"}, [Value])', 'HOA THUONG', 'B', 1e-13),
+    (7, 'h06', 'P', 'CONCATENATEX(Tc, Tc[t], ",", Tc[i], ASC)', 'HOA THUONG', 'b,A,A,b', 1e-13),
+    (7, 'h07', 'P', 'CONCATENATEX(VALUES(Tc[t]), Tc[t], ",", Tc[t], ASC)', 'HOA THUONG', 'A,b', 1e-13),
+    (7, 'h08', 'P', 'CONCATENATEX(Tc, Tc[t], ",", Tc[t], ASC, Tc[i], DESC)', 'HOA THUONG', 'A,A,b,b', 1e-13),
+    (7, 'h09', '', 'CONTAINS({""}, [Value], BLANK())', 'GIA TRI', 'FALSE', 1e-13),
+    (7, 'h10', '', 'CONTAINS({BLANK()}, [Value], "")', 'GIA TRI', 'FALSE', 1e-13),
+    (7, 'h11', 'P', 'CONTAINS(ProbeT, ProbeT[t], BLANK())', 'GIA TRI', 'TRUE', 1e-13),
+    (7, 'h12', 'P', 'CONTAINS(FILTER(ProbeT, NOT ISBLANK(ProbeT[t])), ProbeT[t], BLANK())', 'GIA TRI', 'FALSE', 1e-13),
+    (7, 'h13', 'P', 'CONTAINS(FILTER(ProbeT, ISBLANK(ProbeT[t])), ProbeT[t], "")', 'GIA TRI', 'FALSE', 1e-13),
+    (7, 'h14', '', '"" IN {BLANK()}', 'GIA TRI', 'FALSE', 1e-13),
+    (7, 'h15', '', 'BLANK() IN {""}', 'GIA TRI', 'FALSE', 1e-13),
+    (7, 'h16', 'P', 'CONTAINS(ProbeT, ProbeT[n], BLANK())', 'GIA TRI', 'TRUE', 1e-13),
+    (7, 'h17', 'P', 'CONTAINS(FILTER(ProbeT, NOT ISBLANK(ProbeT[n])), ProbeT[n], BLANK())', 'GIA TRI', 'FALSE', 1e-13),
+    (7, 'h18', 'P', 'CONTAINS(ProbeT, ProbeT[k], "B")', 'GIA TRI', 'TRUE', 1e-13),
+    (7, 'h19', '', 'CONTAINS({FALSE()}, [Value], BLANK())', 'GIA TRI', 'FALSE', 1e-13),
+    (7, 'h20', 'P', 'CONTAINSROW(VALUES(ProbeT[t]), "")', 'GIA TRI', 'TRUE', 1e-13),
+    (7, 'h21', 'P', 'CONTAINS(ProbeT, ProbeT[n], 4.0)', 'GIA TRI', 'TRUE', 1e-13),
+    (7, 'h22', '', 'CONTAINS({1.0}, [Value], 1)', 'GIA TRI', 'TRUE', 1e-13),
+    (7, 'h23', '', 'CONTAINS({DATE(2026, 1, 1)}, [Value], DATE(2026, 1, 1) + 0)', 'GIA TRI', 'TRUE', 1e-13),
+    (7, 'h24', 'P', 'RANK.EQ(0, ProbeT[n])', 'TRONG', '', 1e-13),
+    (7, 'h25', 'P', 'RANK.EQ(1, ProbeT[n], 1)', 'GIA TRI', '1', 1e-13),
+    (7, 'h26', 'P', 'RANKX(Tc, Tc[t], "b")', 'GIA TRI', '1', 1e-13),
+    (7, 'h27', 'P', 'RANKX(Tc, Tc[t], "a", ASC)', 'GIA TRI', '1', 1e-13),
+    (7, 'h28', 'P', 'RANKX(Tc, Tc[t], "a", ASC, DENSE)', 'GIA TRI', '1', 1e-13),
+    (7, 'h29', 'P', 'RANKX(ProbeT, ProbeT[t], "")', 'GIA TRI', '5', 1e-13),
+    (7, 'h30', 'P', 'RANKX(ProbeT, ProbeT[t], BLANK())', 'GIA TRI', '6', 1e-13),
+    (7, 'h31', 'P', 'RANKX(ProbeT, ProbeT[d], DATE(2026, 1, 2))', 'GIA TRI', '3', 1e-13),
+    (7, 'h32', 'P', 'CONCATENATEX(ProbeT, ProbeT[b], ",", ProbeT[n], ASC)', 'THU TU ,', ',TRUE,TRUE,FALSE,TRUE,FALSE', 1e-13),
+    (7, 'h33', 'P', 'CONCATENATEX(ProbeT, ProbeT[n], ",", ProbeT[n], DESC)', 'GIA TRI', '4,4,3,1,1,', 1e-13),
+    (7, 'h34', 'P', 'CONCATENATEX(ProbeT, ProbeT[t], ",", ProbeT[t], DESC)', 'GIA TRI', 'y,x,x,x,,', 1e-13),
+    (7, 'h35', '', 'CONCATENATEX({0.1 + 0.2, 1E+20, 0.000001}, [Value], ";")', 'THU TU ;', '0.3;1E+20;0.000001', 1e-13),
+    (7, 'h36', 'P', 'CONCATENATEX(ProbeT, ProbeT[n], ",", ProbeT[b], ASC, ProbeT[n], ASC)', 'GIA TRI', ',3,4,1,1,4', 1e-13),
+    (7, 'h37', 'P', 'CONCATENATEX(ProbeT, ProbeT[k], BLANK(), ProbeT[k], ASC)', 'GIA TRI', 'aaabbc', 1e-13),
+    (7, 'h38', 'P', 'LEN(CONCATENATEX(ProbeT, ProbeT[t], "|"))', 'GIA TRI', '9', 1e-13),
+    (7, 'j01', '', 'COUNTROWS(GENERATESERIES(0, 0.7, 0.1))', 'GIA TRI', '8', 1e-13),
+    (7, 'j02', '', 'COUNTROWS(GENERATESERIES(0.1, 0.7, 0.2))', 'GIA TRI', '4', 1e-13),
+    (7, 'j03', '', 'COUNTROWS(GENERATESERIES(1, 1.3, 0.1))', 'GIA TRI', '3', 1e-13),
+    (7, 'j04', '', 'COUNTROWS(GENERATESERIES(0, 0.6, 0.2))', 'GIA TRI', '3', 1e-13),
+    (7, 'j05', '', 'CONCATENATEX(GENERATESERIES(0, 0.7, 0.1), [Value], ",", [Value], ASC)', 'GIA TRI', '0,0.1,0.2,0.3,0.4,0.5,0.6,0.7', 1e-13),
+    (7, 'j06', '', 'CONCATENATEX(GENERATESERIES(1, 1.3, 0.1), [Value], ",", [Value], ASC)', 'GIA TRI', '1,1.1,1.2', 1e-13),
+    (7, 'j07', '', 'CONCATENATEX(GENERATESERIES(1, 3), [Value] & "", ",", [Value], ASC)', 'GIA TRI', '1,2,3', 1e-13),
+    (7, 'j08', '', 'COUNTROWS(GENERATESERIES(1, 1))', 'GIA TRI', '1', 1e-13),
+    (7, 'j09', '', 'CONCATENATEX(GENERATESERIES(DATE(2026, 1, 1), DATE(2026, 1, 3), 1.5), FORMAT([Value], "yyyy-mm-dd hh:nn"), ",", [Value], ASC)', 'LOI', '', 1e-13),
+    (7, 'j10', '', 'CONCATENATEX(GENERATESERIES(0.1, 0.7, 0.2), [Value], ",", [Value], ASC)', 'GIA TRI', '0.1,0.3,0.5,0.7', 1e-13),
+    (7, 'j11', 'P', 'CONCATENATEX(SAMPLE(3, Tn, Tn[v], ASC), Tn[v], ",", Tn[v], ASC)', 'GIA TRI', '1,6,10', 1e-13),
+    (7, 'j12', 'P', 'CONCATENATEX(SAMPLE(4, Tn, Tn[v], ASC), Tn[v], ",", Tn[v], ASC)', 'GIA TRI', '1,4,7,10', 1e-13),
+    (7, 'j13', 'P', 'CONCATENATEX(SAMPLE(5, Tn, Tn[v], ASC), Tn[v], ",", Tn[v], ASC)', 'GIA TRI', '1,3,6,8,10', 1e-13),
+    (7, 'j14', 'P', 'CONCATENATEX(SAMPLE(6, Tn, Tn[v], ASC), Tn[v], ",", Tn[v], ASC)', 'GIA TRI', '1,3,5,6,8,10', 1e-13),
+    (7, 'j15', 'P', 'CONCATENATEX(SAMPLE(7, Tn, Tn[v], ASC), Tn[v], ",", Tn[v], ASC)', 'GIA TRI', '1,3,4,6,7,9,10', 1e-13),
+    (7, 'j16', 'P', 'CONCATENATEX(SAMPLE(9, Tn, Tn[v], ASC), Tn[v], ",", Tn[v], ASC)', 'GIA TRI', '1,2,3,4,6,7,8,9,10', 1e-13),
+    (7, 'j17', 'P', 'CONCATENATEX(SAMPLE(1, Tn, Tn[v], ASC), Tn[v], ",", Tn[v], ASC)', 'GIA TRI', '1', 1e-13),
+    (7, 'j18', 'P', 'CONCATENATEX(SAMPLE(3, FILTER(Tn, Tn[v] <= 4), Tn[v], ASC), Tn[v], ",", Tn[v], ASC)', 'GIA TRI', '1,3,4', 1e-13),
+    (7, 'j19', 'P', 'CONCATENATEX(SAMPLE(3, FILTER(Tn, Tn[v] <= 6), Tn[v], ASC), Tn[v], ",", Tn[v], ASC)', 'GIA TRI', '1,4,6', 1e-13),
+    (7, 'j20', 'P', 'CONCATENATEX(SAMPLE(4, FILTER(Tn, Tn[v] <= 6), Tn[v], ASC), Tn[v], ",", Tn[v], ASC)', 'GIA TRI', '1,3,4,6', 1e-13),
+    (7, 'j21', 'P', 'CONCATENATEX(SAMPLE(3, FILTER(Tn, Tn[v] <= 7), Tn[v], ASC), Tn[v], ",", Tn[v], ASC)', 'GIA TRI', '1,4,7', 1e-13),
+    (7, 'j22', 'P', 'CONCATENATEX(SAMPLE(2.5, Tn, Tn[v], ASC), Tn[v], ",", Tn[v], ASC)', 'GIA TRI', '1,6,10', 1e-13),
+    (7, 'j23', 'P', 'CONCATENATEX(SAMPLE(3, Tn, Tn[v], DESC), Tn[v], ",", Tn[v], ASC)', 'GIA TRI', '1,5,10', 1e-13),
+    (7, 'j24', 'P', 'CONCATENATEX(SAMPLE(4, FILTER(Tn, Tn[v] <= 5), Tn[v], ASC), Tn[v], ",", Tn[v], ASC)', 'GIA TRI', '1,2,4,5', 1e-13),
+    (7, 'j25', 'P', 'COUNTROWS(TOPN(2.5, Tn, Tn[v]))', 'GIA TRI', '3', 1e-13),
+    (7, 'j26', 'P', 'COUNTROWS(TOPN(1.4, Tn, Tn[v]))', 'GIA TRI', '1', 1e-13),
+    (7, 'j27', 'P', 'COUNTROWS(TOPN(-1, Tn, Tn[v]))', 'TRONG', '', 1e-13),
+    (7, 'j28', 'P', 'COUNTROWS(TOPN(BLANK(), Tn, Tn[v]))', 'TRONG', '', 1e-13),
+    (7, 'j29', 'P', 'COUNTROWS(TOPN(3.5, Tn, Tn[v]))', 'GIA TRI', '4', 1e-13),
+    (7, 'j30', 'P', 'CONCATENATEX(TOPN(2, ProbeT, ProbeT[n], ASC), ProbeT[k] & ProbeT[n], ",", ProbeT[n], ASC, ProbeT[k], ASC)', 'GIA TRI', 'b,a1,a1', 1e-13),
+    (7, 'j31', 'P', 'CONCATENATEX(TOPN(2, Tc, Tc[t], ASC), Tc[t] & Tc[i], ",", Tc[i], ASC)', 'HOA THUONG', 'A2,A3', 1e-13),
+    (7, 'j32', 'P', 'COUNTROWS(TOPN(1, ProbeT, ProbeT[t], ASC))', 'GIA TRI', '1', 1e-13),
+    (7, 'j33', 'P', 'COUNTROWS(TOPN(2, Tn))', 'GIA TRI', '2', 1e-13),
+    (7, 'j34', 'P', 'CONCATENATEX(TOPN("2", Tn, Tn[v]), Tn[v], ",", Tn[v], ASC)', 'GIA TRI', '9,10', 1e-13),
+    (7, 'j35', 'P', 'COUNTROWS(DISTINCT(Tc[t]))', 'GIA TRI', '2', 1e-13),
+    (7, 'j36', 'P', 'COUNTROWS(EXCEPT(VALUES(Tc[t]), {"A"}))', 'GIA TRI', '1', 1e-13),
+    (7, 'j37', 'P', 'COUNTROWS(INTERSECT(SELECTCOLUMNS(ProbeT, "t", ProbeT[t]), {"", "X"}))', 'GIA TRI', '4', 1e-13),
+    (7, 'j38', 'P', 'COUNTROWS(EXCEPT(SELECTCOLUMNS(ProbeT, "t", ProbeT[t]), {""}))', 'GIA TRI', '5', 1e-13),
+    (7, 'j39', 'P', 'COUNTROWS(UNION(VALUES(ProbeT[k]), {"a"}))', 'GIA TRI', '4', 1e-13),
+    (7, 'j40', 'P', 'COUNTROWS(INTERSECT(SELECTCOLUMNS(ProbeT, "n", ProbeT[n]), {0}))', 'TRONG', '', 1e-13),
+    (7, 'j41', 'P', 'COUNTROWS(EXCEPT(SELECTCOLUMNS(ProbeT, "n", ProbeT[n]), {1, 3, 4}))', 'GIA TRI', '1', 1e-13),
+    (7, 'j42', 'P', 'COUNTROWS(EXCEPT(SELECTCOLUMNS(ProbeT, "n", ProbeT[n] * 1.0), {1, 3, 4}))', 'GIA TRI', '1', 1e-13),
+    (7, 'j43', '', 'CONCATENATEX(UNION({1}, {DATE(2026, 1, 1)}), [Value] & "", ",")', 'THU TU ,', '1,46023', 1e-13),
+    (7, 'j44', '', 'CONCATENATEX(UNION({TRUE()}, {2}), [Value] & "", ",")', 'THU TU ,', '1,2', 1e-13),
+    (7, 'j45', '', 'CONCATENATEX(UNION({1}, {TRUE()}), [Value] & "", ",")', 'THU TU ,', '1,1', 1e-13),
+    (7, 'j46', '', 'CONCATENATEX(UNION({"a"}, {TRUE()}), [Value] & "", ",")', 'THU TU ,', 'a,TRUE', 1e-13),
+    (7, 'j47', '', 'COUNTROWS(EXCEPT({1, 1, 2}, {1}))', 'GIA TRI', '1', 1e-13),
+    (7, 'j48', '', 'COUNTROWS(INTERSECT({1, 2}, {1, 1}))', 'GIA TRI', '1', 1e-13),
+    (7, 'j49', 'P', 'COUNTROWS(NATURALINNERJOIN(SUMMARIZE(ProbeT, ProbeT[t]), SUMMARIZE(FILTER(ProbeT, ProbeT[n] <> 4), ProbeT[t], ProbeT[k])))', 'GIA TRI', '3', 1e-13),
+    (7, 'j50', 'P', 'COUNTROWS(NATURALLEFTOUTERJOIN(SUMMARIZE(ProbeT, ProbeT[t]), SUMMARIZE(FILTER(ProbeT, ProbeT[n] <> 4), ProbeT[t], ProbeT[k])))', 'GIA TRI', '4', 1e-13),
+    (7, 'j51', 'P', 'CONCATENATEX(NATURALLEFTOUTERJOIN(SUMMARIZE(ProbeT, ProbeT[t]), SUMMARIZE(FILTER(ProbeT, ProbeT[n] <> 4), ProbeT[t], ProbeT[k])), "<" & ProbeT[t] & ">" & ProbeT[k], ",", ProbeT[t], ASC)', 'GIA TRI', '<>a,<>,<x>a,<y>b', 1e-13),
+    (7, 'j52', 'P', 'COUNTROWS(NATURALINNERJOIN(SUMMARIZE(ProbeT, ProbeT[k], ProbeT[t]), SUMMARIZE(ProbeT, ProbeT[k], ProbeT[n])))', 'GIA TRI', '9', 1e-13),
+    (7, 'j53', 'P', 'COUNTROWS(NATURALINNERJOIN(ProbeT, SUMMARIZE(ProbeT, ProbeT[k])))', 'GIA TRI', '6', 1e-13),
+    (7, 'j54', '', 'COUNTROWS(NATURALINNERJOIN(SELECTCOLUMNS({1, 2}, "a", [Value]), SELECTCOLUMNS({2, 3}, "a", [Value])))', 'GIA TRI', '1', 1e-13),
+    (7, 'j55', 'P', 'COUNTROWS(NATURALINNERJOIN(SUMMARIZE(ProbeT, ProbeT[k]), SUMMARIZE(ProbeT, ProbeT[k])))', 'GIA TRI', '3', 1e-13),
+    (7, 'j56', 'P', 'COUNTROWS(CROSSJOIN(VALUES(ProbeT[k]), VALUES(ProbeT[t])))', 'GIA TRI', '12', 1e-13),
+    (7, 'j57', 'P', 'CONCATENATEX(SUBSTITUTEWITHINDEX(SUMMARIZE(ProbeT, ProbeT[k], ProbeT[t]), "i", SUMMARIZE(ProbeT, ProbeT[t]), ProbeT[t], ASC), [i] & "", ",", [i], ASC)', 'GIA TRI', '0,1,2,2,3', 1e-13),
+    (7, 'j58', 'P', 'CONCATENATEX(SUBSTITUTEWITHINDEX(SUMMARIZE(ProbeT, ProbeT[k], ProbeT[t]), "i", SUMMARIZE(ProbeT, ProbeT[k]), ProbeT[k], DESC), [i] & ProbeT[t], ",", [i], ASC, ProbeT[t], ASC)', 'GIA TRI', '0x,1,1y,2,2x', 1e-13),
+    (7, 'j59', 'P', 'COUNTROWS(SUBSTITUTEWITHINDEX(SUMMARIZE(ProbeT, ProbeT[k], ProbeT[t]), "i", SUMMARIZE(FILTER(ProbeT, ProbeT[k] <> "a"), ProbeT[k]), ProbeT[k], ASC))', 'GIA TRI', '3', 1e-13),
+    (7, 'j60', 'P', 'CONCATENATEX(SUBSTITUTEWITHINDEX(SUMMARIZE(ProbeT, ProbeT[k], ProbeT[n]), "i", SUMMARIZE(ProbeT, ProbeT[n]), ProbeT[n], ASC), [i] & ProbeT[k], ",", [i], ASC, ProbeT[k], ASC)', 'GIA TRI', '0b,1a,2a,3b,3c', 1e-13),
+    (7, 'j61', '', 'CONCATENATEX(UNION({DATE(2026, 1, 1)}, {"a"}), [Value] & "", ",")', 'THU TU ,', '1/1/2026,a', 1e-13),
+    (7, 'j62', '', 'CONCATENATEX(UNION({DATE(2026, 1, 1)}, {TRUE()}), [Value] & "", ",")', 'THU TU ,', '1/1/2026,12/31/1899', 1e-13),
+    (7, 'j63', '', 'CONCATENATEX(UNION({1.5}, {2}), [Value] & "", ",")', 'THU TU ,', '1.5,2', 1e-13),
+    (7, 'j64', '', 'COUNTROWS(UNION({1, 2}, {3}, {4}))', 'GIA TRI', '4', 1e-13),
+    (7, 'j65', '', 'CONCATENATEX(UNION({BLANK()}, {"a"}), IF(ISBLANK([Value]), "B", [Value]), ",")', 'THU TU ,', 'B,a', 1e-13),
+    (7, 'j66', 'P', 'CONCATENATEX(UNION(VALUES(ProbeT[k]), {"A"}), ProbeT[k], ",", ProbeT[k], ASC)', 'HOA THUONG', 'a,a,b,c', 1e-13),
+    (7, 'j67', 'P', 'COUNTROWS(EXCEPT(VALUES(ProbeT[d]), {DATE(2026, 1, 1)}))', 'GIA TRI', '4', 1e-13),
+    (7, 'j68', 'P', 'COUNTROWS(GENERATE(VALUES(ProbeT[k]), CALCULATETABLE(VALUES(ProbeT[t]))))', 'GIA TRI', '5', 1e-13),
+    (7, 'j69', 'P', 'COUNTROWS(GENERATEALL(VALUES(ProbeT[k]), FILTER(VALUES(ProbeT[t]), ProbeT[t] = "y" && ProbeT[k] = "b")))', 'GIA TRI', '3', 1e-13),
+    (7, 'j70', 'P', 'CONCATENATEX(TOPN(1, VALUES(ProbeT[k]), CALCULATE(SUM(ProbeT[n]))), ProbeT[k], ",")', 'GIA TRI', 'a', 1e-13),
+    (7, 'j71', 'P', 'COUNTROWS(TOPN(2, VALUES(ProbeT[k]), CALCULATE(SUM(ProbeT[n])), ASC))', 'GIA TRI', '2', 1e-13),
+    (7, 'j72', '', 'CONCATENATEX(GENERATESERIES(1, 2, 0.5), [Value] & "", ",")', 'THU TU ,', '1,1.5,2', 1e-13),
+    (7, 'j73', '', 'CONCATENATEX(GENERATESERIES(1, 5), [Value] & "", ",")', 'THU TU ,', '1,2,3,4,5', 1e-13),
+    (7, 'j74', '', 'COUNTROWS(GENERATESERIES(1.5, 3))', 'GIA TRI', '2', 1e-13),
+    (7, 'j75', '', 'CONCATENATEX(GENERATESERIES(DATE(2026, 1, 30), DATE(2026, 2, 1)), [Value] & "", ",")', 'THU TU ,', '1/30/2026,1/31/2026,2/1/2026', 1e-13),
+    (7, 'j76', '', 'COUNTROWS(GENERATESERIES(0, 100000))', 'GIA TRI', '100001', 1e-13),
+    (7, 'j77', '', 'COUNTROWS(GENERATESERIES(-0.3, 0, 0.1))', 'GIA TRI', '3', 1e-13),
+    (7, 'j78', '', 'COUNTROWS(DATATABLE("x", DOUBLE, {{BLANK()}, {1}}))', 'GIA TRI', '2', 1e-13),
+    (7, 'j79', '', 'SUMX(DATATABLE("x", INTEGER, {{2.5}, {-2.5}}), [x])', 'GIA TRI', '0', 1e-13),
+    (7, 'j80', '', 'CONCATENATEX(DATATABLE("x", INTEGER, {{2.5}, {3.5}, {-2.5}}), [x] & "", ",", [x], ASC)', 'GIA TRI', '-3,3,4', 1e-13),
+    (7, 'j81', '', 'CONCATENATEX(DATATABLE("x", CURRENCY, {{1.23455}, {-1.23455}}), [x] & "", ",", [x], ASC)', 'GIA TRI', '-1.2346,1.2346', 1e-13),
+    (7, 'j82', '', 'CONCATENATEX(DATATABLE("x", DATETIME, {{"2026-01-02 13:30:00"}}), FORMAT([x], "yyyy-mm-dd hh:nn"), ",")', 'DUNG', '2026-01-02 13:30', 1e-13),
+    (7, 'j83', '', 'CONCATENATEX(DATATABLE("x", STRING, {{1}}), [x], ",")', 'GIA TRI', '1', 1e-13),
+    (7, 'j84', '', 'CONCATENATEX(DATATABLE("x", BOOLEAN, {{TRUE}, {FALSE}}), [x] & "", ",")', 'THU TU ,', 'TRUE,FALSE', 1e-13),
+    (7, 'j85', '', 'CONCATENATEX({(1, "a"), (2, BLANK())}, [Value1] & ":" & [Value2], ",", [Value1], ASC)', 'GIA TRI', '1:a,2:', 1e-13),
+    (7, 'j86', '', 'CONCATENATEX({1, 2.5}, [Value] & "", ",", [Value], ASC)', 'GIA TRI', '1,2.5', 1e-13),
+    (7, 'j87', '', 'CONCATENATEX({1, "x"}, [Value], ",")', 'THU TU ,', '1,x', 1e-13),
+    (7, 'j88', 'P', 'CONCATENATEX(SAMPLE(-1, Tn, Tn[v], ASC), Tn[v], ",", Tn[v], ASC)', 'LOI', '', 1e-13),
+    (7, 'j89', 'P', 'COUNTROWS(CROSSJOIN(ProbeT, VALUES(ProbeT[k])))', 'LOI', '', 1e-13),
+    (7, 'j90', 'P', 'COUNTROWS(GENERATE(VALUES(ProbeT[k]), TOPN(1, FILTER(ProbeT, ProbeT[k] = EARLIER(ProbeT[k])), ProbeT[n])))', 'LOI', '', 1e-13),
+    (7, 'j91', 'P', 'COUNTROWS(INTERSECT(VALUES(ProbeT[n]), {"1"}))', 'LOI', '', 1e-13),
+    (7, 'j92', '', 'COUNTROWS(INTERSECT({TRUE()}, {1}))', 'LOI', '', 1e-13),
+    (7, 'j93', '', 'COUNTROWS(GENERATESERIES(1, 3, BLANK()))', 'LOI', '', 1e-13),
+    (7, 'j94', '', 'COUNTROWS(GENERATESERIES(BLANK(), 3))', 'LOI', '', 1e-13),
+    (7, 'j95', 'P', 'COUNTROWS(GENERATESERIES(1, 3, MIN(Tn[v]) - 1))', 'LOI', '', 1e-13),
+    (7, 'j96', 'P', 'COUNTROWS(GENERATESERIES(1, 3, -MIN(Tn[v])))', 'LOI', '', 1e-13),
+    (8, 'i01', '', 'BETA.DIST(0, 0.5, 2, FALSE(), 0, 1)', 'LOI', '', 1e-12),
+    (8, 'i02', '', 'BETA.DIST(1, 2, 0.5, FALSE(), 0, 1)', 'LOI', '', 1e-12),
+    (8, 'i03', '', 'BETA.DIST(0, 1, 2, FALSE(), 0, 1)', 'LOI', '', 1e-12),
+    (8, 'i04', '', 'BETA.DIST(1, 2, 1, FALSE(), 0, 1)', 'LOI', '', 1e-12),
+    (8, 'i05', '', 'BETA.DIST(0, 2, 2, FALSE(), 0, 1)', 'GIA TRI', '0', 1e-12),
+    (8, 'i06', '', 'BETA.DIST(1, 2, 2, FALSE(), 0, 1)', 'GIA TRI', '0', 1e-12),
+    (8, 'i07', '', 'BETA.DIST(0, 0.5, 2, FALSE(), 0, 2)', 'LOI', '', 1e-12),
+    (8, 'i08', '', 'BETA.DIST(2, 2, 0.5, FALSE(), 0, 2)', 'GIA TRI', '0', 1e-12),
+    (8, 'i09', '', 'BETA.DIST(0, 1, 2, FALSE(), 0, 2)', 'LOI', '', 1e-12),
+    (8, 'i10', '', 'BETA.DIST(2, 2, 1, FALSE(), 0, 2)', 'GIA TRI', '0', 1e-12),
+    (8, 'i11', '', 'BETA.DIST(0, 2, 2, FALSE(), 0, 2)', 'GIA TRI', '0', 1e-12),
+    (8, 'i12', '', 'BETA.DIST(2, 2, 2, FALSE(), 0, 2)', 'GIA TRI', '0', 1e-12),
+    (8, 'i13', '', 'BETA.DIST(1, 0.5, 2, FALSE(), 1, 3)', 'GIA TRI', '0', 1e-12),
+    (8, 'i14', '', 'BETA.DIST(3, 2, 0.5, FALSE(), 1, 3)', 'GIA TRI', '0', 1e-12),
+    (8, 'i15', '', 'BETA.DIST(1, 1, 2, FALSE(), 1, 3)', 'GIA TRI', '0', 1e-12),
+    (8, 'i16', '', 'BETA.DIST(3, 2, 1, FALSE(), 1, 3)', 'GIA TRI', '0', 1e-12),
+    (8, 'i17', '', 'BETA.DIST(1, 2, 2, FALSE(), 1, 3)', 'GIA TRI', '0', 1e-12),
+    (8, 'i18', '', 'BETA.DIST(3, 2, 2, FALSE(), 1, 3)', 'GIA TRI', '0', 1e-12),
+    (8, 'i19', '', 'BETA.DIST(-1, 0.5, 2, FALSE(), -1, 1)', 'GIA TRI', '0', 1e-12),
+    (8, 'i20', '', 'BETA.DIST(1, 2, 0.5, FALSE(), -1, 1)', 'LOI', '', 1e-12),
+    (8, 'i21', '', 'BETA.DIST(-1, 1, 2, FALSE(), -1, 1)', 'GIA TRI', '0', 1e-12),
+    (8, 'i22', '', 'BETA.DIST(1, 2, 1, FALSE(), -1, 1)', 'LOI', '', 1e-12),
+    (8, 'i23', '', 'BETA.DIST(-1, 2, 2, FALSE(), -1, 1)', 'GIA TRI', '0', 1e-12),
+    (8, 'i24', '', 'BETA.DIST(1, 2, 2, FALSE(), -1, 1)', 'GIA TRI', '0', 1e-12),
+    (8, 'i25', '', 'BETA.DIST(0.5, 0.5, 2, FALSE(), 0.5, 2)', 'GIA TRI', '0', 1e-12),
+    (8, 'i26', '', 'BETA.DIST(2, 2, 0.5, FALSE(), 0.5, 2)', 'GIA TRI', '0', 1e-12),
+    (8, 'i27', '', 'BETA.DIST(0.5, 1, 2, FALSE(), 0.5, 2)', 'GIA TRI', '0', 1e-12),
+    (8, 'i28', '', 'BETA.DIST(2, 2, 1, FALSE(), 0.5, 2)', 'GIA TRI', '0', 1e-12),
+    (8, 'i29', '', 'BETA.DIST(0.5, 2, 2, FALSE(), 0.5, 2)', 'GIA TRI', '0', 1e-12),
+    (8, 'i30', '', 'BETA.DIST(2, 2, 2, FALSE(), 0.5, 2)', 'GIA TRI', '0', 1e-12),
+    (8, 'i31', '', 'BETA.DIST(-2, 0.5, 2, FALSE(), -2, 0)', 'GIA TRI', '0', 1e-12),
+    (8, 'i32', '', 'BETA.DIST(0, 2, 0.5, FALSE(), -2, 0)', 'GIA TRI', '0', 1e-12),
+    (8, 'i33', '', 'BETA.DIST(-2, 1, 2, FALSE(), -2, 0)', 'GIA TRI', '0', 1e-12),
+    (8, 'i34', '', 'BETA.DIST(0, 2, 1, FALSE(), -2, 0)', 'GIA TRI', '0', 1e-12),
+    (8, 'i35', '', 'BETA.DIST(-2, 2, 2, FALSE(), -2, 0)', 'GIA TRI', '0', 1e-12),
+    (8, 'i36', '', 'BETA.DIST(0, 2, 2, FALSE(), -2, 0)', 'GIA TRI', '0', 1e-12),
+    (8, 'i37', '', 'NORM.DIST(BLANK(), 40, 0.5, FALSE())', 'GIA TRI', '0', 1e-12),
+    (8, 'i38', '', 'NORM.DIST(BLANK(), 40, 0.5, TRUE())', 'GIA TRI', '0', 1e-12),
+    (8, 'i39', '', 'POISSON.DIST(2, BLANK(), FALSE())', 'GIA TRI', '0', 1e-12),
+    (8, 'i40', '', 'POISSON.DIST(BLANK(), 800, FALSE())', 'GIA TRI', '0', 1e-12),
+    (8, 'i41', '', 'CHISQ.DIST(BLANK(), 4, FALSE())', 'TRONG', '', 1e-12),
+    (8, 'i42', '', 'CHISQ.DIST(BLANK(), 3, BLANK())', 'TRONG', '', 1e-12),
+    (8, 'i43', '', 'NORM.DIST(-80, BLANK(), 1, TRUE())', 'GIA TRI', '0', 1e-12),
+    (8, 'i44', '', 'POISSON.DIST(BLANK(), BLANK(), TRUE())', 'GIA TRI', '1', 1e-12),
+    (8, 'i45', '', 'EXPON.DIST(BLANK(), 10, BLANK())', 'GIA TRI', '10', 1e-12),
+    (8, 'i46', '', 'NORM.DIST(-80, 0, 1, TRUE())', 'GIA TRI', '0', 1e-12),
+    (8, 'i47', '', 'POISSON.DIST(2, 0, FALSE())', 'GIA TRI', '0', 1e-12),
+    (8, 'i48', '', 'T.DIST(BLANK(), 3, FALSE())', 'GIA TRI', '0.367552596947862', 1e-12),
+    (8, 'i49', '', 'BETA.DIST(BLANK(), 2, 3, TRUE(), -1, 1)', 'GIA TRI', '0.6875', 1e-12),
+    (8, 'i50', '', 'BETA.DIST(BLANK(), 1, 3, FALSE())', 'LOI', '', 1e-12),
+    (8, 'i51', '', 'BETA.DIST(BLANK(), 0.5, 3, FALSE())', 'LOI', '', 1e-12),
+    (8, 'i52', '', 'CHISQ.INV(BLANK(), 3)', 'TRONG', '', 1e-12),
+    (8, 'i53', '', 'EXPON.DIST(BLANK(), BLANK(), TRUE())', 'LOI', '', 1e-12),
+    (8, 'i54', '', 'CHISQ.DIST(BLANK(), BLANK(), TRUE())', 'LOI', '', 1e-12),
+    (8, 'i55', '', 'T.DIST(1, 10000000001, TRUE())', 'LOI', '', 1e-12),
+    (8, 'i56', '', 'T.DIST(1, 10000000000.4, TRUE())', 'GIA TRI', '0.841344746056444', 1e-12),
+    (8, 'i57', '', 'T.DIST.2T(1, 10000000001)', 'LOI', '', 1e-12),
+    (8, 'i58', '', 'T.DIST.RT(1, 10000000001)', 'LOI', '', 1e-12),
+    (8, 'i59', '', 'T.INV(0.9, 10000000001)', 'LOI', '', 1e-12),
+    (8, 'i60', '', 'T.INV.2T(0.1, 10000000001)', 'LOI', '', 1e-12),
+    (8, 'i61', '', 'CHISQ.DIST.RT(1, 10000000001)', 'LOI', '', 1e-12),
+    (8, 'i62', '', 'CHISQ.INV.RT(0.5, 10000000001)', 'DUNG', '', 1e-12),
+    (8, 'i63', '', 'CHISQ.INV(0.5, 10000000001)', 'LOI', '', 1e-12),
+    (8, 'i64', '', 'CONFIDENCE.T(0.05, 1, 10000000002)', 'LOI', '', 1e-12),
+    (8, 'i65', '', 'CONFIDENCE.T(0.05, 1, 10000000001)', 'GIA TRI', '1.959963984679283e-05', 1e-12),
+    (8, 'i66', '', 'POISSON.DIST(3, 1E300, TRUE())', 'GIA TRI', '0', 1e-12),
+    (8, 'i67', '', 'BETA.DIST(0.5, 1E10, 1E10, TRUE())', 'GIA TRI', '0.5', 1e-09),
+    (8, 'i68', '', 'BETA.DIST(0.5, 10000000001, 2, TRUE())', 'GIA TRI', '0', 1e-12),
+    (8, 'i69', '', 'CHISQ.INV.RT(1E-25, 1)', 'GIA TRI', '109.95976503477954', 1e-12),
+    (8, 'i70', '', 'CHISQ.INV.RT(1E-30, 1)', 'GIA TRI', '132.79989270501423', 1e-12),
+    (8, 'i71', '', 'CHISQ.INV.RT(1E-35, 1)', 'GIA TRI', '155.66899418643519', 1e-12),
+    (8, 'i72', '', 'CHISQ.INV.RT(1E-40, 1)', 'GIA TRI', '178.55925611137764', 1e-12),
+    (8, 'i73', '', 'CHISQ.INV.RT(1E-50, 1)', 'GIA TRI', '224.38474831879648', 1e-12),
+    (8, 'i74', '', 'CHISQ.INV.RT(1E-60, 1)', 'GIA TRI', '270.25194055659415', 1e-12),
+    (8, 'i75', '', 'CHISQ.INV.RT(1E-80, 1)', 'GIA TRI', '362.06472294280434', 1e-12),
+    (8, 'i76', '', 'CHISQ.INV.RT(1E-25, 3)', 'GIA TRI', '119.47733292953417', 1e-12),
+    (8, 'i77', '', 'CHISQ.INV.RT(1E-30, 3)', 'GIA TRI', '142.67798622346095', 1e-12),
+    (8, 'i78', '', 'CHISQ.INV.RT(1E-35, 3)', 'GIA TRI', '165.85242388420096', 1e-12),
+    (8, 'i79', '', 'CHISQ.INV.RT(1E-40, 3)', 'GIA TRI', '189.00751035200005', 1e-12),
+    (8, 'i80', '', 'CHISQ.INV.RT(1E-50, 3)', 'GIA TRI', '235.27613356172455', 1e-12),
+    (8, 'i81', '', 'CHISQ.INV.RT(1E-60, 3)', 'GIA TRI', '281.505848852262', 1e-12),
+    (8, 'i82', '', 'CHISQ.INV.RT(1E-80, 3)', 'GIA TRI', '373.8913252063283', 1e-12),
+    (8, 'i83', '', 'CHISQ.INV.RT(1E-25, 30)', 'GIA TRI', '193.004094652902', 1e-12),
+    (8, 'i84', '', 'CHISQ.INV.RT(1E-30, 30)', 'GIA TRI', '219.605693933873', 1e-12),
+    (8, 'i85', '', 'CHISQ.INV.RT(1E-35, 30)', 'GIA TRI', '245.750932546893', 1e-12),
+    (8, 'i86', '', 'CHISQ.INV.RT(1E-40, 30)', 'GIA TRI', '271.547921755051', 1e-12),
+    (8, 'i87', '', 'CHISQ.INV.RT(1E-50, 30)', 'GIA TRI', '322.367807044621', 1e-12),
+    (8, 'i88', '', 'CHISQ.INV.RT(1E-60, 30)', 'GIA TRI', '372.436924349502', 1e-12),
+    (8, 'i89', '', 'CHISQ.INV.RT(1E-80, 30)', 'GIA TRI', '471.086189953931', 1e-12),
+    (8, 'i90', '', 'CHISQ.INV.RT(1E-25, 300)', 'GIA TRI', '631.221338468103', 1e-12),
+    (8, 'i91', '', 'CHISQ.INV.RT(1E-30, 300)', 'GIA TRI', '673.428380494447', 1e-12),
+    (8, 'i92', '', 'CHISQ.INV.RT(1E-35, 300)', 'GIA TRI', '713.659385204671', 1e-12),
+    (8, 'i93', '', 'CHISQ.INV.RT(1E-40, 300)', 'GIA TRI', '752.345176904196', 1e-12),
+    (8, 'i94', '', 'CHISQ.INV.RT(1E-50, 300)', 'GIA TRI', '826.1837704221', 1e-12),
+    (8, 'i95', '', 'CHISQ.INV.RT(1E-60, 300)', 'GIA TRI', '896.486171253212', 1e-12),
+    (8, 'i96', '', 'CHISQ.INV.RT(1E-80, 300)', 'GIA TRI', '1029.77126531349', 1e-12),
+    (8, 'i97', '', 'CHISQ.INV(1-1E-12, 3)', 'GIA TRI', '58.9198006659047', 1e-12),
+    (8, 'i98', '', 'CHISQ.INV(1-1E-13, 3)', 'GIA TRI', '63.5983323249989', 1e-12),
+    (8, 'i99', '', 'CHISQ.INV(1-1E-14, 3)', 'GIA TRI', '68.2746125386517', 1e-12),
+    (8, 'o01', '', 'CHISQ.INV(1-1E-15, 3)', 'GIA TRI', '72.9441386711294', 1e-12),
+    (8, 'o02', '', 'T.INV(1E-30, 1)', 'GIA TRI', '-3.18309886183791E+29', 1e-12),
+    (8, 'o03', '', 'T.INV.2T(1E-30, 1)', 'GIA TRI', '6.36619772367581E+29', 1e-12),
+    (8, 'o04', '', 'BETA.INV(1E-30, 0.5, 0.5)', 'GIA TRI', '2.46740110027234E-60', 1e-12),
+    (8, 'o05', '', 'NORM.S.INV(1E-320)', 'LOI', '', 1e-12),
+    (8, 'o06', '', 'CHISQ.INV.RT(1.5, 2)', 'LOI', '', 1e-12),
+    (8, 'o07', '', 'T.DIST.RT(1E300, 3)', 'LOI', '', 1e-12),
+    (8, 'o08', '', 'T.DIST.2T(1E300, 3)', 'LOI', '', 1e-12),
+    (8, 'o09', '', 'T.DIST(1E300, 3, FALSE())', 'LOI', '', 1e-12),
+    (8, 'o10', '', 'NORM.DIST(1, 0, 1E-300, FALSE())', 'LOI', '', 1e-12),
+    (8, 'o11', '', 'NORM.S.DIST(1E300, TRUE())', 'GIA TRI', '1', 1e-12),
+    (8, 'o12', '', 'NORM.S.DIST(-1E300, FALSE())', 'LOI', '', 1e-12),
+    (8, 'o13', '', 'NORM.S.DIST(1E154, FALSE())', 'GIA TRI', '0', 1e-12),
+    (8, 'o14', '', 'NORM.S.DIST(1.4E154, FALSE())', 'LOI', '', 1e-12),
+    (8, 'o15', '', 'T.DIST(1E154, 3, TRUE())', 'GIA TRI', '1', 1e-12),
+    (8, 'o16', '', 'T.DIST(1.4E154, 3, TRUE())', 'LOI', '', 1e-12),
+    (8, 'o17', '', 'BETA.DIST(BLANK(), 2, 3, TRUE(), 0, 2)', 'TRONG', '', 1e-12),
+    (8, 'o18', '', 'BETA.DIST(BLANK(), 2, 3, FALSE(), 0, 2)', 'TRONG', '', 1e-12),
+    (8, 'o19', '', 'BETA.DIST(BLANK(), 2, 3, TRUE(), BLANK(), 2)', 'TRONG', '', 1e-12),
+    (8, 'o20', '', 'CONFIDENCE.T(0.05, 1, 0.5)', 'LOI', '', 1e-12),
+    (8, 'o21', '', 'CONFIDENCE.NORM(0.05, 1, 1E12)', 'GIA TRI', '1.95996398454005E-06', 1e-12),
+    (8, 'o22', '', 'CONFIDENCE.NORM(0.05, 1, 0.5)', 'GIA TRI', '1.95996398454005', 1e-12),
+    (8, 'o23', '', 'CHISQ.INV(0.5, 0.5)', 'GIA TRI', '0.454936423119573', 1e-12),
+    (8, 'o24', '', 'T.INV(0.9, 0.5)', 'GIA TRI', '3.07768353717525', 1e-12),
+    (8, 'o25', '', 'BETA.DIST(0, 2, 3, TRUE(), 0, 1)', 'GIA TRI', '0', 1e-12),
+    (8, 'o26', '', 'EXPON.DIST(0, 10, TRUE())', 'GIA TRI', '0', 1e-12),
+    (8, 'o27', '', 'CHISQ.INV(0, 3)', 'GIA TRI', '0', 1e-12),
+    (8, 'o28', '', 'CHISQ.DIST(0, 3, TRUE())', 'GIA TRI', '0', 1e-12),
+    (8, 'o29', '', 'BETA.INV(0.5, 2, 3, BLANK(), 2)', 'GIA TRI', '0.771455136264779', 1e-12),
+    (8, 'o30', '', 'NORM.S.INV(2.2250738585072014E-308)', 'GIA TRI', '-37.5193793471445', 1e-12),
+    (8, 'o31', '', 'CHISQ.INV.RT(1E-16, 1)', 'GIA TRI', '68.96946095851658', 1e-12),
+    (8, 'o32', '', 'CHISQ.INV.RT(1E-18, 1)', 'GIA TRI', '78.05916496911269', 1e-12),
+    (8, 'o33', '', 'CHISQ.INV.RT(1E-20, 1)', 'GIA TRI', '87.16173342690982', 1e-12),
+    (8, 'o34', '', 'CHISQ.INV.RT(1E-21, 1)', 'GIA TRI', '91.71704148692781', 1e-12),
+    (8, 'o35', '', 'CHISQ.INV.RT(1E-22, 1)', 'GIA TRI', '96.27469565562079', 1e-12),
+    (8, 'o36', '', 'CHISQ.INV.RT(1E-23, 1)', 'GIA TRI', '100.83448593425915', 1e-12),
+    (8, 'o37', '', 'CHISQ.INV.RT(1E-24, 1)', 'GIA TRI', '105.39622924710082', 1e-12),
+    (8, 'o38', '', 'CHISQ.INV.RT(1E-26, 1)', 'GIA TRI', '114.52495171283793', 1e-12),
+    (8, 'o39', '', 'CHISQ.INV.RT(1E-30, 1)', 'GIA TRI', '132.79989270501423', 1e-12),
+    (8, 'o40', '', 'CHISQ.INV.RT(1E-40, 1)', 'GIA TRI', '178.55925611137764', 1e-12),
+    (8, 'o41', '', 'CHISQ.INV.RT(1E-60, 1)', 'GIA TRI', '270.25194055659415', 1e-12),
+    (8, 'o42', '', 'CHISQ.INV.RT(1E-16, 2)', 'GIA TRI', '73.6827229758095', 1e-12),
+    (8, 'o43', '', 'CHISQ.INV.RT(1E-18, 2)', 'GIA TRI', '82.8930633477856', 1e-12),
+    (8, 'o44', '', 'CHISQ.INV.RT(1E-20, 2)', 'GIA TRI', '92.1034037197618', 1e-12),
+    (8, 'o45', '', 'CHISQ.INV.RT(1E-21, 2)', 'GIA TRI', '96.7085739057499', 1e-12),
+    (8, 'o46', '', 'CHISQ.INV.RT(1E-22, 2)', 'GIA TRI', '101.313744091738', 1e-12),
+    (8, 'o47', '', 'CHISQ.INV.RT(1E-23, 2)', 'GIA TRI', '105.918914277726', 1e-12),
+    (8, 'o48', '', 'CHISQ.INV.RT(1E-24, 2)', 'GIA TRI', '110.524084463714', 1e-12),
+    (8, 'o49', '', 'CHISQ.INV.RT(1E-26, 2)', 'GIA TRI', '119.73442483569', 1e-12),
+    (8, 'o50', '', 'CHISQ.INV.RT(1E-30, 2)', 'GIA TRI', '138.155105579643', 1e-12),
+    (8, 'o51', '', 'CHISQ.INV.RT(1E-40, 2)', 'GIA TRI', '184.206807439524', 1e-12),
+    (8, 'o52', '', 'CHISQ.INV.RT(1E-60, 2)', 'GIA TRI', '276.310211159285', 1e-12),
+    (8, 'o53', '', 'CHISQ.INV.RT(1E-16, 3)', 'GIA TRI', '77.6081020504261', 1e-12),
+    (8, 'o54', '', 'CHISQ.INV.RT(1E-18, 3)', 'GIA TRI', '86.9291973855037', 1e-12),
+    (8, 'o55', '', 'CHISQ.INV.RT(1E-20, 3)', 'GIA TRI', '96.2391239380938', 1e-12),
+    (8, 'o56', '', 'CHISQ.INV.RT(1E-21, 3)', 'GIA TRI', '100.89056442205532', 1e-12),
+    (8, 'o57', '', 'CHISQ.INV.RT(1E-22, 3)', 'GIA TRI', '105.53993874639636', 1e-12),
+    (8, 'o58', '', 'CHISQ.INV.RT(1E-23, 3)', 'GIA TRI', '110.18742437165639', 1e-12),
+    (8, 'o59', '', 'CHISQ.INV.RT(1E-24, 3)', 'GIA TRI', '114.8331767717752', 1e-12),
+    (8, 'o60', '', 'CHISQ.INV.RT(1E-26, 3)', 'GIA TRI', '124.12001416282764', 1e-12),
+    (8, 'o61', '', 'CHISQ.INV.RT(1E-30, 3)', 'GIA TRI', '142.67798622346095', 1e-12),
+    (8, 'o62', '', 'CHISQ.INV.RT(1E-40, 3)', 'GIA TRI', '189.00751035200005', 1e-12),
+    (8, 'o63', '', 'CHISQ.INV.RT(1E-60, 3)', 'GIA TRI', '281.505848852262', 1e-12),
+    (8, 'o64', '', 'CHISQ.INV.RT(1E-16, 5)', 'GIA TRI', '84.4116831006333', 1e-12),
+    (8, 'o65', '', 'CHISQ.INV.RT(1E-18, 5)', 'GIA TRI', '93.9356115685072', 1e-12),
+    (8, 'o66', '', 'CHISQ.INV.RT(1E-20, 5)', 'GIA TRI', '103.428977237758', 1e-12),
+    (8, 'o67', '', 'CHISQ.INV.RT(1E-21, 5)', 'GIA TRI', '108.165976665532', 1e-12),
+    (8, 'o68', '', 'CHISQ.INV.RT(1E-22, 5)', 'GIA TRI', '112.897278253704', 1e-12),
+    (8, 'o69', '', 'CHISQ.INV.RT(1E-23, 5)', 'GIA TRI', '117.623359913176', 1e-12),
+    (8, 'o70', '', 'CHISQ.INV.RT(1E-24, 5)', 'GIA TRI', '122.344641417628', 1e-12),
+    (8, 'o71', '', 'CHISQ.INV.RT(1E-26, 5)', 'GIA TRI', '131.77424529829', 1e-12),
+    (8, 'o72', '', 'CHISQ.INV.RT(1E-30, 5)', 'GIA TRI', '150.589684135677', 1e-12),
+    (8, 'o73', '', 'CHISQ.INV.RT(1E-40, 5)', 'GIA TRI', '197.44468613194988', 1e-12),
+    (8, 'o74', '', 'CHISQ.INV.RT(1E-60, 5)', 'GIA TRI', '290.6988718325499', 1e-12),
+    (8, 'o75', '', 'CHISQ.INV.RT(1E-16, 10)', 'GIA TRI', '98.6820343868031', 1e-12),
+    (8, 'o76', '', 'CHISQ.INV.RT(1E-18, 10)', 'GIA TRI', '108.646515980049', 1e-12),
+    (8, 'o77', '', 'CHISQ.INV.RT(1E-20, 10)', 'GIA TRI', '118.541442591047', 1e-12),
+    (8, 'o78', '', 'CHISQ.INV.RT(1E-21, 10)', 'GIA TRI', '123.466726287805', 1e-12),
+    (8, 'o79', '', 'CHISQ.INV.RT(1E-22, 10)', 'GIA TRI', '128.378897899088', 1e-12),
+    (8, 'o80', '', 'CHISQ.INV.RT(1E-23, 10)', 'GIA TRI', '133.279018429324', 1e-12),
+    (8, 'o81', '', 'CHISQ.INV.RT(1E-24, 10)', 'GIA TRI', '138.168023090299', 1e-12),
+    (8, 'o82', '', 'CHISQ.INV.RT(1E-26, 10)', 'GIA TRI', '147.915909082979', 1e-12),
+    (8, 'o83', '', 'CHISQ.INV.RT(1E-30, 10)', 'GIA TRI', '167.309340630588', 1e-12),
+    (8, 'o84', '', 'CHISQ.INV.RT(1E-40, 10)', 'GIA TRI', '215.358951786982', 1e-12),
+    (8, 'o85', '', 'CHISQ.INV.RT(1E-60, 10)', 'GIA TRI', '310.362743386946', 1e-12),
+    (8, 'p01', '', 'NORM.S.DIST(-19.55, TRUE())', 'GIA TRI', '2.06260463070117E-85', 1e-12),
+    (8, 'p02', '', 'NORM.S.DIST(1.47, TRUE())', 'GIA TRI', '0.929219123008314', 1e-12),
+    (8, 'p03', '', 'NORM.S.DIST(-24.87, TRUE())', 'GIA TRI', '7.85772136552877E-137', 1e-12),
+    (8, 'p04', '', 'NORM.S.DIST(-35.46, TRUE())', 'GIA TRI', '1.01710771915936E-275', 1e-12),
+    (8, 'p05', '', 'NORM.S.DIST(-23.97, TRUE())', 'GIA TRI', '2.85874374354426E-127', 1e-12),
+    (8, 'p06', '', 'NORM.S.DIST(-0.854, FALSE())', 'GIA TRI', '0.277039126129479', 1e-12),
+    (8, 'p07', '', 'NORM.S.DIST(-0.518, FALSE())', 'GIA TRI', '0.348854435792777', 1e-12),
+    (8, 'p08', '', 'NORM.S.DIST(3.004, FALSE())', 'GIA TRI', '4.37894901979573E-03', 1e-12),
+    (8, 'p09', '', 'NORM.DIST(1.02, 38.8, 20.64, TRUE())', 'GIA TRI', '3.35931047645117E-02', 1e-12),
+    (8, 'p10', '', 'NORM.DIST(113.32, 1.7, 0.5529, TRUE())', 'GIA TRI', '1', 1e-12),
+    (8, 'p11', '', 'NORM.DIST(144.32, 87.6, 1.13, FALSE())', 'GIA TRI', '0', 1e-12),
+    (8, 'p12', '', 'NORM.DIST(103.28, 58.8, 0.3497, TRUE())', 'GIA TRI', '1', 1e-12),
+    (8, 'p13', '', 'NORM.S.INV(9.329E-19)', 'GIA TRI', '-8.76511868304951', 1e-12),
+    (8, 'p14', '', 'NORM.S.INV(4.251E-151)', 'GIA TRI', '-26.1556393538561', 1e-12),
+    (8, 'p15', '', 'NORM.S.INV(3.713E-109)', 'GIA TRI', '-22.1653081593311', 1e-12),
+    (8, 'p16', '', 'NORM.S.INV(1.395E-149)', 'GIA TRI', '-26.0220264845773', 1e-12),
+    (8, 'p17', '', 'NORM.S.INV(0.9999353)', 'GIA TRI', '3.82759775171308', 1e-12),
+    (8, 'p18', '', 'NORM.S.INV(0.9999388)', 'GIA TRI', '3.8412687783391', 1e-12),
+    (8, 'p19', '', 'NORM.INV(0.9797, -59.8, 8.461)', 'GIA TRI', '-42.4753246156816', 1e-12),
+    (8, 'p20', '', 'NORM.INV(0.0586, -72.2, 0.9065)', 'GIA TRI', '-73.6201547514249', 1e-12),
+    (8, 'p21', '', 'NORM.INV(0.5689, 37.9, 19.89)', 'GIA TRI', '41.352393612179', 1e-12),
+    (8, 'p22', '', 'EXPON.DIST(0.3717, 0.8342, FALSE())', 'GIA TRI', '0.611797314232064', 1e-12),
+    (8, 'p23', '', 'EXPON.DIST(0.008374, 1.077, TRUE())', 'GIA TRI', '8.97825062905821E-03', 1e-12),
+    (8, 'p24', '', 'EXPON.DIST(1.718, 1.943, TRUE())', 'GIA TRI', '0.964494724929341', 1e-12),
+    (8, 'p25', '', 'EXPON.DIST(0.06986, 0.8916, FALSE())', 'GIA TRI', '0.837758963046642', 1e-12),
+    (8, 'p26', '', 'POISSON.DIST(244, 0.09391, FALSE())', 'GIA TRI', '0', 1e-12),
+    (8, 'p27', '', 'POISSON.DIST(4, 198.4, FALSE())', 'GIA TRI', '4.42517265414564E-79', 1e-12),
+    (8, 'p28', '', 'POISSON.DIST(292, 0.08329, FALSE())', 'GIA TRI', '0', 1e-12),
+    (8, 'p29', '', 'POISSON.DIST(169, 13.98, FALSE())', 'GIA TRI', '7.74358442740327E-118', 1e-12),
+    (8, 'p30', '', 'POISSON.DIST(175, 135.2, FALSE())', 'GIA TRI', '1.42353164340735E-04', 1e-12),
+    (8, 'p31', '', 'POISSON.DIST(1, 9.629, FALSE())', 'GIA TRI', '6.33518965032059E-04', 1e-12),
+    (8, 'p32', '', 'POISSON.DIST(225, 0.07036, TRUE())', 'GIA TRI', '1', 1e-12),
+    (8, 'p33', '', 'CHISQ.DIST(0.004304, 150, FALSE())', 'GIA TRI', '6.438915111119429e-306', 1e-12),
+    (8, 'p34', '', 'CHISQ.DIST(0.002063, 2, TRUE())', 'GIA TRI', '1.03096818674584E-03', 1e-12),
+    (8, 'p35', '', 'CHISQ.DIST(0.001924, 400, FALSE())', 'GIA TRI', '0', 1e-12),
+    (8, 'p36', '', 'CHISQ.DIST(0.002175, 2, TRUE())', 'GIA TRI', '1.08690888617318E-03', 1e-12),
+    (8, 'p37', '', 'CHISQ.DIST(0.04443, 30, TRUE())', 'GIA TRI', '1.18618017425235E-37', 1e-12),
+    (8, 'p38', '', 'CHISQ.DIST(25.06, 13, TRUE())', 'GIA TRI', '0.977331781123421', 1e-12),
+    (8, 'p39', '', 'CHISQ.DIST(0.008358, 2, FALSE())', 'GIA TRI', '0.497914859934746', 1e-12),
+    (8, 'p40', '', 'CHISQ.DIST.RT(0.01911, 7)', 'GIA TRI', '0.99999999272327', 1e-12),
+    (8, 'p41', '', 'CHISQ.DIST.RT(4.514, 2)', 'GIA TRI', '0.10466400625614', 1e-12),
+    (8, 'p42', '', 'CHISQ.DIST.RT(21.29, 7)', 'GIA TRI', '3.36382753808476E-03', 1e-12),
+    (8, 'p43', '', 'CHISQ.DIST.RT(0.6775, 4)', 'GIA TRI', '0.95407436749769', 1e-12),
+    (8, 'p44', '', 'CHISQ.DIST.RT(5.213, 4)', 'GIA TRI', '0.266132166504786', 1e-12),
+    (8, 'p45', '', 'CHISQ.INV(0.7555, 6)', 'GIA TRI', '7.91362400044974', 1e-12),
+    (8, 'p46', '', 'CHISQ.INV(0.4087, 3)', 'GIA TRI', '1.90997641206874', 1e-12),
+    (8, 'p47', '', 'CHISQ.INV(0.7753, 15)', 'GIA TRI', '18.7624718607983', 1e-12),
+    (8, 'p48', '', 'CHISQ.INV(0.1118, 1)', 'GIA TRI', '0.019763358840776', 1e-12),
+    (8, 'p49', '', 'CHISQ.INV(0.1225, 3)', 'GIA TRI', '0.68169836994854', 1e-12),
+    (8, 'p50', '', 'CHISQ.INV.RT(4.084E-07, 40)', 'GIA TRI', '100.505441755263', 1e-12),
+    (8, 'p51', '', 'CHISQ.INV.RT(0.0007268, 6)', 'GIA TRI', '23.2175343132715', 1e-12),
+    (8, 'p52', '', 'CHISQ.INV.RT(1.686E-07, 1)', 'GIA TRI', '27.36330949639339', 1e-12),
+    (8, 'p53', '', 'CHISQ.INV.RT(4.987E-09, 1)', 'GIA TRI', '34.19448831234646', 1e-12),
+    (8, 'p54', '', 'CHISQ.INV.RT(1.573E-12, 1)', 'GIA TRI', '49.955158365425156', 1e-12),
+    (8, 'p55', '', 'BETA.DIST(0.9728, 4.26, 15.6, FALSE())', 'GIA TRI', '2.77786941799692E-19', 1e-12),
+    (8, 'p56', '', 'BETA.DIST(0.7459, 60.4, 5.69, TRUE())', 'GIA TRI', '1.64306770008657E-04', 1e-12),
+    (8, 'p57', '', 'BETA.DIST(0.2278, 7.38, 37.0, FALSE())', 'GIA TRI', '3.32889284842367', 1e-12),
+    (8, 'p58', '', 'BETA.DIST(0.5924, 5.51, 58.0, FALSE())', 'GIA TRI', '6.90142943963643E-16', 1e-12),
+    (8, 'p59', '', 'BETA.DIST(0.3991, 24.0, 15.7, TRUE())', 'GIA TRI', '4.48997862475944E-03', 1e-12),
+    (8, 'p60', '', 'BETA.DIST(0.5989, 45.0, 35.2, TRUE())', 'GIA TRI', '0.750540056291721', 1e-12),
+    (8, 'p61', '', 'BETA.DIST(0.2816, 11.6, 0.566, FALSE())', 'GIA TRI', '4.26281220878306E-06', 1e-12),
+    (8, 'p62', '', 'BETA.DIST(4.278, 0.746, 5.6, FALSE(), -2, 7)', 'GIA TRI', '1.43613239104056E-03', 1e-12),
+    (8, 'p63', '', 'BETA.DIST(-1.64, 2.54, 1.47, TRUE(), -2, 7)', 'GIA TRI', '5.4801039264347E-04', 1e-12),
+    (8, 'p64', '', 'BETA.INV(0.6785, 36.0, 6.71)', 'GIA TRI', '0.87259651162012', 1e-12),
+    (8, 'p65', '', 'BETA.INV(0.3198, 86.9, 4.83)', 'GIA TRI', '0.93927986006658', 1e-12),
+    (8, 'p66', '', 'BETA.INV(0.9639, 131.0, 3.73)', 'GIA TRI', '0.991860466841584', 1e-12),
+    (8, 'p67', '', 'BETA.INV(0.5554, 47.1, 1.08)', 'GIA TRI', '0.986113482980696', 1e-12),
+    (8, 'p68', '', 'BETA.INV(0.4904, 64.4, 0.215)', 'GIA TRI', '0.999541377879212', 1e-12),
+    (8, 'p69', '', 'BETA.INV(0.4689, 48.9, 2.77)', 'GIA TRI', '0.949729147576925', 1e-12),
+    (8, 'p70', '', 'T.DIST(-7.254, 120, FALSE())', 'GIA TRI', '1.11270450969717E-10', 1e-12),
+    (8, 'p71', '', 'T.DIST(8.64, 1, TRUE())', 'GIA TRI', '0.963321776501956', 1e-12),
+    (8, 'p72', '', 'T.DIST(4.225, 9, FALSE())', 'GIA TRI', '1.64176634654308E-03', 1e-12),
+    (8, 'p73', '', 'T.DIST(6.59, 40, TRUE())', 'GIA TRI', '0.999999964939632', 1e-12),
+    (8, 'p74', '', 'T.DIST(-8.528, 9, TRUE())', 'GIA TRI', '6.61847639516239E-06', 1e-12),
+    (8, 'p75', '', 'T.DIST(1.938, 1000, TRUE())', 'GIA TRI', '0.973547782086339', 1e-12),
+    (8, 'p76', '', 'T.DIST(10.803, 17, FALSE())', 'GIA TRI', '3.41384729910301E-09', 1e-12),
+    (8, 'p77', '', 'T.DIST.2T(3.253, 2)', 'GIA TRI', '8.29161035101896E-02', 1e-12),
+    (8, 'p78', '', 'T.DIST.2T(6.945, 2)', 'GIA TRI', '2.01094167102647E-02', 1e-12),
+    (8, 'p79', '', 'T.DIST.2T(2.833, 200)', 'GIA TRI', '5.08361446885881E-03', 1e-12),
+    (8, 'p80', '', 'T.DIST.2T(8.846, 2)', 'GIA TRI', '1.25394111547412E-02', 1e-12),
+    (8, 'p81', '', 'T.DIST.RT(-1.425, 2)', 'GIA TRI', '0.85489401185799', 1e-12),
+    (8, 'p82', '', 'T.DIST.RT(-5.628, 30)', 'GIA TRI', '0.999998020257045', 1e-12),
+    (8, 'p83', '', 'T.DIST.RT(4.207, 1)', 'GIA TRI', '7.42834165729553E-02', 1e-12),
+    (8, 'p84', '', 'T.DIST.RT(-0.231, 4)', 'GIA TRI', '0.585675299599452', 1e-12),
+    (8, 'p85', '', 'T.INV(0.4105, 3)', 'GIA TRI', '-0.246782581330125', 1e-12),
+    (8, 'p86', '', 'T.INV(0.1578, 400)', 'GIA TRI', '-1.00480126001118', 1e-12),
+    (8, 'p87', '', 'T.INV(0.6283, 6)', 'GIA TRI', '0.342855370161792', 1e-12),
+    (8, 'p88', '', 'T.INV(0.5004, 6)', 'GIA TRI', '1.04511584555454E-03', 1e-12),
+    (8, 'p89', '', 'T.INV(0.2626, 3)', 'GIA TRI', '-0.716917951693378', 1e-12),
+    (8, 'p90', '', 'T.INV.2T(0.2879, 2)', 'GIA TRI', '1.43440102709505', 1e-12),
+    (8, 'p91', '', 'T.INV.2T(1.2181, 40)', 'GIA TRI', '-0.278714264678643', 1e-12),
+    (8, 'p92', '', 'T.INV.2T(1.6075, 15)', 'GIA TRI', '-0.880457745063882', 1e-12),
+    (8, 'p93', '', 'T.INV.2T(0.9367, 40)', 'GIA TRI', '7.99192404116002E-02', 1e-12),
+    (8, 'p94', '', 'CONFIDENCE.NORM(0.442, 0.9753, 324)', 'GIA TRI', '4.16572462338693E-02', 1e-12),
+    (8, 'p95', '', 'CONFIDENCE.NORM(0.205, 2.712, 4499)', 'GIA TRI', '5.12456710793618E-02', 1e-12),
+    (8, 'p96', '', 'CONFIDENCE.NORM(0.284, 0.4794, 3805)', 'GIA TRI', '8.32650933141326E-03', 1e-12),
+    (8, 'p97', '', 'CONFIDENCE.T(0.46, 45.42, 3382)', 'GIA TRI', '0.577117706915072', 1e-12),
+    (8, 'p98', '', 'CONFIDENCE.T(0.473, 1.987, 3249)', 'GIA TRI', '2.50184251927825E-02', 1e-12),
+    (8, 'p99', '', 'CONFIDENCE.T(0.116, 5.592, 1963)', 'GIA TRI', '0.198469031409346', 1e-12),
+    (8, 'q01', '', 'EXPON.DIST(1E-10, 1, TRUE())', 'GIA TRI', '9.9999999995E-11', 1e-12),
+    (8, 'q02', '', 'EXPON.DIST(BLANK(), 10, FALSE())', 'GIA TRI', '10', 1e-12),
+    (8, 'q03', '', 'EXPON.DIST(0, 10, FALSE())', 'GIA TRI', '10', 1e-12),
+    (8, 'q04', '', 'CHISQ.DIST(BLANK(), 1, FALSE())', 'LOI', '', 1e-12),
+    (8, 'q05', '', 'CHISQ.DIST(BLANK(), 3, FALSE())', 'TRONG', '', 1e-12),
+    (8, 'q06', '', 'CHISQ.DIST(0, 3, FALSE())', 'GIA TRI', '0', 1e-12),
+    (8, 'q07', '', 'BETA.DIST(BLANK(), 2, 3, FALSE())', 'TRONG', '', 1e-12),
+    (8, 'q08', '', 'BETA.DIST(0, 2, 3, FALSE())', 'GIA TRI', '0', 1e-12),
+    (8, 'q09', '', 'BETA.DIST(1, 2, 3, FALSE())', 'GIA TRI', '0', 1e-12),
+    (8, 'q10', '', 'BETA.DIST(1, 2, 3, FALSE(), 1, 3)', 'GIA TRI', '0', 1e-12),
+    (8, 'q11', '', 'BETA.DIST(3, 2, 3, FALSE(), 1, 3)', 'GIA TRI', '0', 1e-12),
+    (8, 'q12', '', 'BETA.DIST(0, 1, 1, FALSE())', 'LOI', '', 1e-12),
+    (8, 'q13', '', 'BETA.DIST(0, 0.5, 2, FALSE(), 0, 1)', 'LOI', '', 1e-12),
+    (8, 'q14', '', 'BETA.DIST(0, 0.5, 2, FALSE(), 0, 2)', 'LOI', '', 1e-12),
+    (8, 'q15', '', 'BETA.DIST(1, 2, 0.5, FALSE())', 'LOI', '', 1e-12),
+    (8, 'q16', '', 'BETA.DIST(3, 2, 0.5, FALSE(), 1, 3)', 'GIA TRI', '0', 1e-12),
+    (8, 'q17', '', 'BETA.DIST(0.5, 2, 3, FALSE(), 0, 1)', 'GIA TRI', '1.5', 1e-12),
+    (8, 'q18', '', 'BETA.DIST(1, 2, 3, TRUE(), 1, 3)', 'GIA TRI', '0', 1e-12),
+    (8, 'q19', '', 'CHISQ.DIST(1, 10000000000, TRUE())', 'GIA TRI', '0', 1e-12),
+    (8, 'q20', '', 'CHISQ.DIST(1, 10000000001, TRUE())', 'LOI', '', 1e-12),
+    (8, 'q21', '', 'T.DIST(1, 100000000000, TRUE())', 'LOI', '', 1e-12),
+    (8, 'q22', '', 'CHISQ.INV(0.5, 100000000000)', 'LOI', '', 1e-12),
+    (8, 'q23', '', 'T.INV(0.9, 100000000000)', 'LOI', '', 1e-12),
+    (8, 'q24', '', 'CHISQ.INV.RT(1E-20, 3)', 'GIA TRI', '96.2391239380938', 1e-12),
+    (8, 'q25', '', 'CHISQ.INV.RT(1E-100, 3)', 'GIA TRI', '466.2143575712914', 1e-12),
+    (8, 'q26', '', 'CHISQ.INV.RT(1E-200, 3)', 'GIA TRI', '927.4170108566863', 1e-12),
+    (8, 'q27', '', 'CHISQ.INV.RT(1E-250, 3)', 'GIA TRI', '1157.8970495795134', 1e-12),
+    (8, 'q28', '', 'CHISQ.INV.RT(1E-290, 3)', 'GIA TRI', '1342.2513632084697', 1e-12),
+    (8, 'q29', '', 'CHISQ.INV(1E-300, 3)', 'GIA TRI', '2.41798793102479E-200', 1e-12),
+    (8, 'q30', '', 'CHISQ.INV(0.999999999999, 3)', 'GIA TRI', '58.9198006659047', 1e-12),
+    (8, 'q31', '', 'T.INV(1E-300, 2)', 'GIA TRI', '-7.07106781186578E+149', 1e-12),
+    (8, 'q32', '', 'T.INV(1E-100, 5)', 'GIA TRI', '-1.56839255909934E+20', 1e-12),
+    (8, 'q33', '', 'BETA.INV(1E-300, 2, 3)', 'GIA TRI', '4.08248290463863e-151', 1e-12),
+    (8, 'q34', '', 'BETA.INV(0.9999999999999, 2, 3)', 'GIA TRI', '0.999970756578438', 1e-12),
+    (8, 'q35', '', 'NORM.S.INV(1E-300)', 'GIA TRI', '-37.0470962993612', 1e-12),
+    (8, 'q36', '', 'NORM.S.INV(0.9999999999999999)', 'GIA TRI', '8.20953615160139', 1e-12),
+    (8, 'q37', '', 'NORM.S.DIST(-37.5, TRUE())', 'GIA TRI', '4.60535300958195E-308', 1e-12),
+    (8, 'q38', '', 'NORM.S.DIST(-38, TRUE())', 'GIA TRI', '0', 1e-12),
+    (8, 'q39', '', 'NORM.S.DIST(-37.6, FALSE())', 'GIA TRI', '4.04414480934823E-308', 1e-12),
+    (8, 'q40', '', 'T.DIST.RT(10000000000, 3)', 'GIA TRI', '1.10265779084358E-30', 1e-12),
+    (8, 'q41', '', 'CHISQ.DIST.RT(1400, 10)', 'GIA TRI', '9.92039147980003E-295', 1e-12),
+    (8, 'q42', '', 'POISSON.DIST(0, 800, FALSE())', 'GIA TRI', '0', 1e-12),
+    (8, 'q43', '', 'POISSON.DIST(1000, 1, FALSE())', 'GIA TRI', '0', 1e-12),
+    (8, 'q44', '', 'NORM.S.DIST(TRUE(), TRUE())', 'GIA TRI', '0.841344746068543', 1e-12),
+    (8, 'q45', '', 'NORM.S.DIST(DATE(1900, 1, 1), TRUE())', 'GIA TRI', '0.977249868051821', 1e-12),
+    (8, 'q46', '', 'NORM.S.DIST(1, "TRUE")', 'GIA TRI', '0.841344746068543', 1e-12),
+    (8, 'q47', '', 'NORM.S.DIST("abc", TRUE())', 'LOI', '', 1e-12),
+    (8, 'q48', '', 'CONFIDENCE.NORM(0.05, -1, 50)', 'LOI', '', 1e-12),
+    (8, 'q49', '', 'CONFIDENCE.NORM(0.05, 0, 50)', 'LOI', '', 1e-12),
+    (8, 'q50', '', 'CONFIDENCE.T(0.05, 0, 50)', 'LOI', '', 1e-12),
+    (8, 'q51', '', 'NORM.DIST(1, 0, 1E-300, TRUE())', 'GIA TRI', '1', 1e-12),
+    (8, 'q52', '', 'NORM.INV(0.5, 0, 1E-300)', 'GIA TRI', '0', 1e-12),
+    (8, 'q53', '', 'EXPON.DIST(1000, 10, FALSE())', 'GIA TRI', '0', 1e-12),
+    (8, 'q54', '', 'T.DIST(1E-300, 3, FALSE())', 'GIA TRI', '0.367552596947862', 1e-12),
+    (8, 'q55', '', 'POISSON.DIST(10, 1E-300, FALSE())', 'GIA TRI', '0', 1e-12),
+    (8, 'q56', '', 'POISSON.DIST(2147483648, 5, TRUE())', 'GIA TRI', '1', 1e-12),
+    (8, 'q57', '', 'CHISQ.DIST(1, 2147483648, TRUE())', 'GIA TRI', '0', 1e-12),
+    (8, 'q58', '', 'BETA.DIST(0.5, 0.001, 2, TRUE())', 'GIA TRI', '0.999806746536948', 1e-12),
+    (8, 'q59', '', 'BETA.INV(0.5, 0.001, 2)', 'GIA TRI', '3.43500091198766E-302', 1e-12),
+    (8, 'q60', '', 'T.INV.2T(1E-300, 3)', 'GIA TRI', '1.30163808920716E+100', 1e-12),
+    (8, 'q61', '', 'T.INV.2T(1.9999999999, 3)', 'GIA TRI', '-2804.29374799673', 1e-12),
+    (8, 'q62', '', 'NORM.S.DIST(-1E300, TRUE())', 'GIA TRI', '0', 1e-12),
+    (8, 'q63', '', 'NORM.S.DIST(1E300, FALSE())', 'LOI', '', 1e-12),
+    (8, 'q64', '', 'T.DIST(-1E300, 3, TRUE())', 'LOI', '', 1e-12),
+    (8, 'q65', '', 'CHISQ.DIST(1E300, 3, TRUE())', 'GIA TRI', '1', 1e-12),
+    (8, 'q66', '', 'POISSON.DIST(1E15, 1E15, TRUE())', 'DUNG', '', 1e-12),
+    (8, 'q67', '', 'CHISQ.INV.RT(0.5, 10000000000)', 'DUNG', '', 1e-12),
+    (8, 'q68', '', 'POISSON.DIST(1E9, 1E9, TRUE())', 'DUNG', '', 1e-12),
+    (8, 'q69', '', 'POISSON.DIST(3, 2, "1")', 'GIA TRI', '0.857123460498547', 1e-12),
+    (8, 'u01', 'D', 'NORM.DIST(1, 0, MIN(Qd[zero]), TRUE())', 'LOI', '', 1e-12),
+    (8, 'u02', 'D', 'NORM.DIST(1, 0, MIN(Qd[neg1]), TRUE())', 'LOI', '', 1e-12),
+    (8, 'u03', 'D', 'NORM.S.INV(MIN(Qd[zero]))', 'LOI', '', 1e-12),
+    (8, 'u04', 'D', 'NORM.S.INV(MIN(Qd[one]))', 'LOI', '', 1e-12),
+    (8, 'u05', 'D', 'NORM.INV(0.5, 40, MIN(Qd[zero]))', 'LOI', '', 1e-12),
+    (8, 'u06', 'D', 'EXPON.DIST(MIN(Qd[neg1]), 10, TRUE())', 'LOI', '', 1e-12),
+    (8, 'u07', 'D', 'EXPON.DIST(1, MIN(Qd[zero]), TRUE())', 'LOI', '', 1e-12),
+    (8, 'u08', 'D', 'POISSON.DIST(MIN(Qd[neg1]), 5, TRUE())', 'LOI', '', 1e-12),
+    (8, 'u09', 'D', 'POISSON.DIST(3, MIN(Qd[neg1]), TRUE())', 'LOI', '', 1e-12),
+    (8, 'u10', 'D', 'CHISQ.DIST(MIN(Qd[neg1]), 3, TRUE())', 'LOI', '', 1e-12),
+    (8, 'u11', 'D', 'BETA.DIST(MIN(Qd[x15]), 2, 3, TRUE())', 'LOI', '', 1e-12),
+    (8, 'u12', 'D', 'BETA.INV(MIN(Qd[zero]), 2, 3)', 'LOI', '', 1e-12),
+    (8, 'u13', 'D', 'T.DIST(1, MIN(Qd[zero]), TRUE())', 'LOI', '', 1e-12),
+    (8, 'u14', 'D', 'T.DIST.2T(MIN(Qd[neg1]), 60)', 'LOI', '', 1e-12),
+    (8, 'u15', 'D', 'CONFIDENCE.T(0.05, 1, MIN(Qd[one]))', 'LOI', '', 1e-12),
+    (8, 'u16', 'D', 'IFERROR(NORM.S.INV(MIN(Qd[zero])), 9)', 'GIA TRI', '9', 1e-12),
+    (8, 'u17', 'D', 'IFERROR(T.DIST(1, MIN(Qd[zero]), TRUE()), 9)', 'GIA TRI', '9', 1e-12),
+    (8, 'u18', 'D', 'IFERROR(POISSON.DIST(MIN(Qd[neg1]), 5, TRUE()), 9)', 'GIA TRI', '9', 1e-12),
+    (8, 'u20', '', 'POISSON.DIST(2.5, 5, TRUE())', 'GIA TRI', '0.265025915297362', 1e-12),
+    (8, 'u21', '', 'POISSON.DIST(2.4, 5, TRUE())', 'GIA TRI', '0.124652019483081', 1e-12),
+    (8, 'u22', '', 'POISSON.DIST(-0.4, 5, TRUE())', 'GIA TRI', '6.73794699908547E-03', 1e-12),
+    (8, 'u23', '', 'POISSON.DIST(2.5, 5, FALSE())', 'GIA TRI', '0.140373895814281', 1e-12),
+    (8, 'u24', '', 'CHISQ.DIST(0.5, 1.5, TRUE())', 'GIA TRI', '0.221199216928595', 1e-12),
+    (8, 'u25', '', 'CHISQ.DIST(0.5, 0.5, TRUE())', 'GIA TRI', '0.520499877813047', 1e-12),
+    (8, 'u26', '', 'CHISQ.DIST(0.5, 0.4, TRUE())', 'LOI', '', 1e-12),
+    (8, 'u27', '', 'CHISQ.INV(0.6, 1.5)', 'GIA TRI', '1.83258146374831', 1e-12),
+    (8, 'u28', '', 'CHISQ.INV.RT(0.05, 2.5)', 'GIA TRI', '7.81472790325118', 1e-12),
+    (8, 'u29', '', 'CHISQ.DIST.RT(2, 2.5)', 'GIA TRI', '0.57240670447088', 1e-12),
+    (8, 'u30', '', 'T.DIST(1, 1.5, TRUE())', 'GIA TRI', '0.788675134594813', 1e-12),
+    (8, 'u31', '', 'T.DIST(1, 0.5, TRUE())', 'GIA TRI', '0.75', 1e-12),
+    (8, 'u32', '', 'T.DIST.2T(1, 2.5)', 'GIA TRI', '0.391002218955771', 1e-12),
+    (8, 'u33', '', 'T.DIST.RT(1, 2.5)', 'GIA TRI', '0.195501109477885', 1e-12),
+    (8, 'u34', '', 'T.INV(0.75, 2.5)', 'GIA TRI', '0.764892328404345', 1e-12),
+    (8, 'u35', '', 'T.INV.2T(0.5, 2.5)', 'GIA TRI', '0.764892328404345', 1e-12),
+    (8, 'u36', '', 'CONFIDENCE.T(0.05, 1, 2.5)', 'GIA TRI', '2.48413771175033', 1e-12),
+    (8, 'u37', '', 'CONFIDENCE.T(0.05, 1, 1.5)', 'GIA TRI', '8.98464353209376', 1e-12),
+    (8, 'u38', '', 'CONFIDENCE.NORM(0.05, 2.5, 1.5)', 'GIA TRI', '3.46475956087419', 1e-12),
+    (8, 'u39', '', 'CONFIDENCE.NORM(0.05, 2.5, 0.4)', 'LOI', '', 1e-12),
+    (8, 'u40', '', 'CONFIDENCE.NORM(0.05, 2.5, 2.5)', 'GIA TRI', '2.82896433519043', 1e-12),
+    (8, 'u41', '', 'T.INV.2T(2, 60)', 'LOI', '', 1e-12),
+    (8, 'u42', '', 'T.INV.2T(0, 60)', 'LOI', '', 1e-12),
+    (8, 'u43', '', 'T.INV.2T(2.5, 60)', 'LOI', '', 1e-12),
+    (8, 'u44', '', 'T.INV(0, 3)', 'LOI', '', 1e-12),
+    (8, 'u45', '', 'T.INV(1, 3)', 'LOI', '', 1e-12),
+    (8, 'u46', '', 'BETA.INV(1, 2, 3)', 'LOI', '', 1e-12),
+    (8, 'u47', '', 'CHISQ.INV(1, 2)', 'LOI', '', 1e-12),
+    (8, 'u48', '', 'CHISQ.INV.RT(1, 2)', 'GIA TRI', '0', 1e-12),
+    (8, 'u49', '', 'CHISQ.INV.RT(0, 2)', 'LOI', '', 1e-12),
+    (8, 'u50', '', 'POISSON.DIST(2, 0, TRUE())', 'GIA TRI', '1', 1e-12),
+    (8, 'u51', '', 'EXPON.DIST(0, 10, TRUE())', 'GIA TRI', '0', 1e-12),
+    (8, 'u52', '', 'BETA.DIST(0.5, 0, 3, TRUE())', 'LOI', '', 1e-12),
+    (8, 'u53', '', 'BETA.DIST(2, 8, 10, TRUE(), 3, 1)', 'LOI', '', 1e-12),
+    (8, 'u54', '', 'BETA.DIST(1, 8, 10, TRUE(), 1, 1)', 'LOI', '', 1e-12),
+    (8, 'u55', '', 'NORM.S.DIST(40, TRUE())', 'GIA TRI', '1', 1e-12),
+    (8, 'u56', '', 'NORM.S.DIST(-38.5, TRUE())', 'GIA TRI', '0', 1e-12),
+    (8, 'u57', '', 'NORM.S.DIST(-39, FALSE())', 'GIA TRI', '0', 1e-12),
+    (8, 'u58', '', 'CONFIDENCE.NORM(1, 2.5, 50)', 'LOI', '', 1e-12),
+    (8, 'u59', '', 'CONFIDENCE.NORM(0, 2.5, 50)', 'LOI', '', 1e-12),
+    (8, 'u60', '', 'CONFIDENCE.T(1, 1, 50)', 'LOI', '', 1e-12),
+    (8, 'u61', '', 'CONFIDENCE.T(0, 1, 50)', 'LOI', '', 1e-12),
+    (8, 'u62', '', 'CHISQ.DIST(0, 1, FALSE())', 'LOI', '', 1e-12),
+    (8, 'u63', '', 'CHISQ.DIST(0, 1, TRUE())', 'GIA TRI', '0', 1e-12),
+    (8, 'u64', '', 'BETA.DIST(0, 0.5, 0.5, FALSE())', 'LOI', '', 1e-12),
+    (8, 'u65', '', 'T.DIST(0, 1, FALSE())', 'GIA TRI', '0.318309886183791', 1e-12),
+    (8, 'u66', '', 'CHISQ.DIST(BLANK(), 2, TRUE())', 'TRONG', '', 1e-12),
+    (8, 'u67', '', 'T.DIST(BLANK(), 3, TRUE())', 'GIA TRI', '0.5', 1e-12),
+    (8, 'u68', '', 'NORM.S.INV(BLANK())', 'LOI', '', 1e-12),
+    (8, 'u69', '', 'POISSON.DIST(BLANK(), 5, FALSE())', 'GIA TRI', '6.73794699908547E-03', 1e-12),
+    (8, 'u70', '', 'EXPON.DIST(1, 10, BLANK())', 'GIA TRI', '4.53999297624849E-04', 1e-12),
+    (8, 'u71', '', 'NORM.DIST(42, 40, 1.5, BLANK())', 'GIA TRI', '0.109340049783996', 1e-12),
+    (8, 'u72', '', 'BETA.DIST(0.5, 2, 3, TRUE(), BLANK(), BLANK())', 'LOI', '', 1e-12),
+    (8, 'u73', '', 'T.DIST(10000000000, 3, TRUE())', 'GIA TRI', '1', 1e-12),
+    (8, 'u74', '', 'CHISQ.DIST(0.0000000001, 4, TRUE())', 'GIA TRI', '1.24999999995834E-21', 1e-12),
+    (8, 'u75', '', 'POISSON.DIST(1000, 1000, TRUE())', 'GIA TRI', '0.508409367168506', 1e-12),
+    (8, 'u76', '', 'BETA.DIST(0.0000000001, 0.5, 0.5, TRUE())', 'GIA TRI', '6.36619772378192E-06', 1e-12),
+    (8, 'u77', '', 'T.INV(0.0000000001, 2)', 'GIA TRI', '-70710.6781080481', 1e-12),
+    (8, 'u78', '', 'CHISQ.INV(0.0000000001, 50)', 'GIA TRI', '9.77111487587713', 1e-12),
+    (8, 'u79', '', 'BETA.INV(0.5, 1000, 1000)', 'GIA TRI', '0.5', 1e-12),
+    (8, 'u80', '', 'T.DIST(-40, 1000000, TRUE())', 'GIA TRI', '0', 1e-12),
+    (8, 'u81', '', 'NORM.INV(1E-300, 0, 1)', 'GIA TRI', '-37.0470962993612', 1e-12),
+    (8, 'u82', '', 'POISSON.DIST(30, 0.00001, TRUE())', 'GIA TRI', '1', 1e-12),
+    (8, 'u83', '', 'BETA.DIST(0.5, 100000, 100000, TRUE())', 'GIA TRI', '0.5', 1e-12),
+    (8, 'u84', '', 'T.DIST(0.5, 10000000000, TRUE())', 'GIA TRI', '0.691462461268512', 1e-12),
+    (8, 'u86', '', 'NORM.S.DIST(1, 1)', 'GIA TRI', '0.841344746068543', 1e-12),
+    (8, 'u87', '', 'NORM.S.DIST(1, 0)', 'GIA TRI', '0.241970724519143', 1e-12),
+    (8, 'u88', '', 'POISSON.DIST(2, 5, 2)', 'GIA TRI', '0.124652019483081', 1e-12),
+    (8, 'u89', '', 'CHISQ.DIST(3, 7, FALSE())', 'GIA TRI', '9.25081978822616E-02', 1e-12),
+    (8, 'u90', '', 'BETA.DIST(0.2, 0.7, 3.5, FALSE())', 'GIA TRI', '1.66810338515997', 1e-12),
+    (8, 'u91', '', 'T.DIST(-2.3, 7, FALSE())', 'GIA TRI', '0.040516853782231', 1e-12),
+    (8, 'u92', '', 'T.INV(0.995, 1)', 'GIA TRI', '63.6567411628715', 1e-12),
+    (8, 'u93', '', 'BETA.INV(0.001, 0.3, 0.4)', 'GIA TRI', '4.15973986007565E-10', 1e-12),
+    (8, 'u94', '', 'CHISQ.INV.RT(0.999, 1)', 'GIA TRI', '1.57079714926249E-06', 1e-12),
+    (8, 'u95', '', 'NORM.S.INV(0.975)', 'GIA TRI', '1.95996398454005', 1e-12),
+    (8, 'u96', '', 'POISSON.DIST(7, 2.5, TRUE())', 'GIA TRI', '0.995753304510655', 1e-12),
+    (8, 'w01', '', 'NORM.DIST(BLANK(), 40, 1.5, TRUE())', 'GIA TRI', '5.73478250200242E-157', 1e-12),
+    (8, 'w02', '', 'NORM.DIST(42, BLANK(), 1.5, TRUE())', 'GIA TRI', '1', 1e-12),
+    (8, 'w03', '', 'NORM.DIST(42, 40, BLANK(), TRUE())', 'LOI', '', 1e-12),
+    (8, 'w04', '', 'NORM.DIST(42, 40, 1.5, BLANK())', 'GIA TRI', '0.109340049783996', 1e-12),
+    (8, 'w05', '', 'NORM.S.DIST(BLANK(), TRUE())', 'GIA TRI', '0.5', 1e-12),
+    (8, 'w06', '', 'NORM.S.DIST(1, BLANK())', 'GIA TRI', '0.241970724519143', 1e-12),
+    (8, 'w07', '', 'NORM.INV(BLANK(), 40, 1.5)', 'LOI', '', 1e-12),
+    (8, 'w08', '', 'NORM.INV(0.9, BLANK(), 1.5)', 'GIA TRI', '1.9223273483169', 1e-12),
+    (8, 'w09', '', 'NORM.INV(0.9, 40, BLANK())', 'LOI', '', 1e-12),
+    (8, 'w10', '', 'EXPON.DIST(BLANK(), 10, TRUE())', 'TRONG', '', 1e-12),
+    (8, 'w11', '', 'EXPON.DIST(0.2, BLANK(), TRUE())', 'LOI', '', 1e-12),
+    (8, 'w12', '', 'EXPON.DIST(0.2, 10, BLANK())', 'GIA TRI', '1.35335283236613', 1e-12),
+    (8, 'w13', '', 'POISSON.DIST(BLANK(), 5, TRUE())', 'GIA TRI', '6.73794699908547E-03', 1e-12),
+    (8, 'w14', '', 'POISSON.DIST(2, BLANK(), TRUE())', 'GIA TRI', '1', 1e-12),
+    (8, 'w15', '', 'POISSON.DIST(2, 5, BLANK())', 'GIA TRI', '8.42243374885683E-02', 1e-12),
+    (8, 'w16', '', 'CHISQ.DIST(BLANK(), 3, TRUE())', 'TRONG', '', 1e-12),
+    (8, 'w17', '', 'CHISQ.DIST(2, BLANK(), TRUE())', 'LOI', '', 1e-12),
+    (8, 'w18', '', 'CHISQ.DIST(2, 3, BLANK())', 'GIA TRI', '0.207553748710297', 1e-12),
+    (8, 'w19', '', 'CHISQ.DIST.RT(BLANK(), 3)', 'GIA TRI', '1', 1e-12),
+    (8, 'w20', '', 'CHISQ.DIST.RT(2, BLANK())', 'LOI', '', 1e-12),
+    (8, 'w21', '', 'CHISQ.INV(BLANK(), 2)', 'TRONG', '', 1e-12),
+    (8, 'w22', '', 'CHISQ.INV(0.6, BLANK())', 'LOI', '', 1e-12),
+    (8, 'w23', '', 'CHISQ.INV.RT(BLANK(), 10)', 'LOI', '', 1e-12),
+    (8, 'w24', '', 'CHISQ.INV.RT(0.05, BLANK())', 'LOI', '', 1e-12),
+    (8, 'w25', '', 'BETA.DIST(BLANK(), 2, 3, TRUE(), 0, 1)', 'TRONG', '', 1e-12),
+    (8, 'w26', '', 'BETA.DIST(0.5, BLANK(), 3, TRUE(), 0, 1)', 'LOI', '', 1e-12),
+    (8, 'w27', '', 'BETA.DIST(0.5, 2, BLANK(), TRUE(), 0, 1)', 'LOI', '', 1e-12),
+    (8, 'w28', '', 'BETA.DIST(0.5, 2, 3, BLANK(), 0, 1)', 'GIA TRI', '1.5', 1e-12),
+    (8, 'w29', '', 'BETA.DIST(0.5, 2, 3, TRUE(), BLANK(), 1)', 'GIA TRI', '0.6875', 1e-12),
+    (8, 'w30', '', 'BETA.DIST(0.5, 2, 3, TRUE(), 0, BLANK())', 'LOI', '', 1e-12),
+    (8, 'w31', '', 'BETA.INV(BLANK(), 2, 3, 0, 1)', 'LOI', '', 1e-12),
+    (8, 'w32', '', 'BETA.INV(0.5, BLANK(), 3, 0, 1)', 'LOI', '', 1e-12),
+    (8, 'w33', '', 'BETA.INV(0.5, 2, BLANK(), 0, 1)', 'LOI', '', 1e-12),
+    (8, 'w34', '', 'BETA.INV(0.5, 2, 3, BLANK(), 1)', 'GIA TRI', '0.38572756813239', 1e-12),
+    (8, 'w35', '', 'BETA.INV(0.5, 2, 3, 0, BLANK())', 'LOI', '', 1e-12),
+    (8, 'w36', '', 'T.DIST(BLANK(), 3, TRUE())', 'GIA TRI', '0.5', 1e-12),
+    (8, 'w37', '', 'T.DIST(1, BLANK(), TRUE())', 'LOI', '', 1e-12),
+    (8, 'w38', '', 'T.DIST(1, 3, BLANK())', 'GIA TRI', '0.206748335783172', 1e-12),
+    (8, 'w39', '', 'T.DIST.2T(BLANK(), 3)', 'GIA TRI', '1', 1e-12),
+    (8, 'w40', '', 'T.DIST.2T(1, BLANK())', 'LOI', '', 1e-12),
+    (8, 'w41', '', 'T.DIST.RT(BLANK(), 3)', 'GIA TRI', '0.5', 1e-12),
+    (8, 'w42', '', 'T.DIST.RT(1, BLANK())', 'LOI', '', 1e-12),
+    (8, 'w43', '', 'T.INV(BLANK(), 3)', 'LOI', '', 1e-12),
+    (8, 'w44', '', 'T.INV(0.75, BLANK())', 'LOI', '', 1e-12),
+    (8, 'w45', '', 'T.INV.2T(BLANK(), 3)', 'LOI', '', 1e-12),
+    (8, 'w46', '', 'T.INV.2T(0.5, BLANK())', 'LOI', '', 1e-12),
+    (8, 'w47', '', 'CONFIDENCE.NORM(BLANK(), 2.5, 50)', 'LOI', '', 1e-12),
+    (8, 'w48', '', 'CONFIDENCE.NORM(0.05, BLANK(), 50)', 'LOI', '', 1e-12),
+    (8, 'w49', '', 'CONFIDENCE.NORM(0.05, 2.5, BLANK())', 'LOI', '', 1e-12),
+    (8, 'w50', '', 'CONFIDENCE.T(BLANK(), 1, 50)', 'LOI', '', 1e-12),
+    (8, 'w51', '', 'CONFIDENCE.T(0.05, BLANK(), 50)', 'LOI', '', 1e-12),
+    (8, 'w52', '', 'CONFIDENCE.T(0.05, 1, BLANK())', 'LOI', '', 1e-12),
+    (8, 'w53', '', 'CHISQ.DIST(BLANK(), 2, FALSE())', 'GIA TRI', '0.5', 1e-12),
+    (8, 'w54', '', 'POISSON.DIST(-0.5, 5, TRUE())', 'LOI', '', 1e-12),
+    (8, 'w55', '', 'POISSON.DIST(-0.6, 5, TRUE())', 'LOI', '', 1e-12),
+    (8, 'w56', '', 'POISSON.DIST(100000, 100000, TRUE())', 'GIA TRI', '0.50084104309934', 1e-12),
+    (8, 'w57', '', 'POISSON.DIST(10000000, 5, TRUE())', 'GIA TRI', '1', 1e-12),
+    (8, 'w58', '', 'POISSON.DIST(100000, 100000, FALSE())', 'GIA TRI', '1.2615652097053E-03', 1e-12),
+    (8, 'w59', '', 'BETA.DIST(1, 0.5, 2, FALSE(), 1, 3)', 'GIA TRI', '0', 1e-12),
+    (8, 'w60', '', 'BETA.DIST(1, 2, 1, FALSE())', 'LOI', '', 1e-12),
+    (8, 'w61', '', 'BETA.INV(0.5, 2, 3, 3, 1)', 'LOI', '', 1e-12),
+    (8, 'w62', '', 'T.DIST(-3, 10000000000, TRUE())', 'GIA TRI', '1.34989803495398E-03', 1e-12),
+    (8, 'w63', '', 'CHISQ.DIST(100000, 100000, TRUE())', 'GIA TRI', '0.500594708104793', 1e-12),
+    (8, 'w64', '', 'CHISQ.INV(0.5, 100000)', 'GIA TRI', '99999.3333341235', 1e-12),
+    (8, 'w65', '', 'T.INV(0.975, 10000000000)', 'GIA TRI', '1.959963984777281', 1e-12),
+    (8, 'w66', '', 'BETA.DIST(-0.5, 2, 3, TRUE(), -1, 1)', 'GIA TRI', '0.26171875', 1e-12),
+    (8, 'w67', '', 'NORM.S.DIST(1, -1)', 'GIA TRI', '0.841344746068543', 1e-12),
+    (8, 'w68', '', 'CHISQ.INV.RT(1E-300, 3)', 'GIA TRI', '1388.3367738546858', 1e-12),
+    (8, 'w69', '', 'T.DIST.RT(-1, 3)', 'GIA TRI', '0.804498890522115', 1e-12),
+    (8, 'w70', '', 'T.DIST.2T(0, 3)', 'GIA TRI', '1', 1e-12),
+    (8, 'w71', '', 'CONFIDENCE.T(0.05, 1, 10000000000)', 'GIA TRI', '1.9599639847772815e-05', 1e-12),
+    (8, 'w72', '', 'NORM.DIST(42, 40, BLANK(), FALSE())', 'LOI', '', 1e-12),
+    (9, 'e21', 'Q', '1 / MIN(Qn[z])', 'GIA TRI', 'inf', 1e-13),
+    (9, 'e22', 'Q', '0 / MIN(Qn[z])', 'GIA TRI', '-nan(ind)', 1e-13),
+    (9, 'e23', 'Q', '-1 / MIN(Qn[z])', 'GIA TRI', '-inf', 1e-13),
+    (9, 'e24', 'Q', '1 / MINX(FILTER(Qn, FALSE()), Qn[z])', 'GIA TRI', 'inf', 1e-13),
+    (9, 'e25', 'Q', 'ISERROR(1 / MINX(FILTER(Qn, FALSE()), Qn[z]))', 'GIA TRI', 'TRUE', 1e-13),
+    (9, 'e26', 'Q', 'IFERROR(1 / MINX(FILTER(Qn, FALSE()), Qn[z]), 5)', 'GIA TRI', '5', 1e-13),
+    (9, 'e27', 'Q', 'MINX(FILTER(Qn, FALSE()), Qn[z]) / MIN(Qn[z])', 'TRONG', '', 1e-13),
+    (9, 'e28', 'Q', 'ISERROR(MINX(FILTER(Qn, FALSE()), Qn[z]) / MIN(Qn[z]))', 'GIA TRI', 'FALSE', 1e-13),
+    (9, 'e29', 'Q', 'SUMX(Qn, 1 / Qn[z])', 'GIA TRI', 'inf', 1e-13),
+    (9, 'e30', 'Q', 'IFERROR(SUMX(Qn, 1 / Qn[z]), 5)', 'GIA TRI', '5', 1e-13),
+    (9, 'e31', 'Q', 'ISERROR(SUMX(Qn, 1 / Qn[z]))', 'GIA TRI', 'TRUE', 1e-13),
+    (9, 'e32', 'Q', 'IFERROR(1 / MIN(Qn[z]) + 1, 5)', 'GIA TRI', '5', 1e-13),
+    (9, 'e33', 'Q', '1 / MIN(Qn[z]) & ""', 'GIA TRI', 'inf', 1e-13),
+    (9, 'e34', 'Q', 'IF(1 / MIN(Qn[z]) > 1E300, "big", "small")', 'GIA TRI', 'big', 1e-13),
+    (9, 'e35', 'Q', 'ISERROR(MIN(Qn[z]) / MIN(Qn[z]))', 'GIA TRI', 'TRUE', 1e-13),
+    (9, 'e36', 'Q', '0 / MIN(Qn[z]) & ""', 'GIA TRI', '-nan(ind)', 1e-13),
+    (9, 'e37', 'Q', 'ISBLANK(0 / MIN(Qn[z]))', 'GIA TRI', 'FALSE', 1e-13),
+    (9, 'e38', 'Q', 'IFERROR(MOD(1, MIN(Qn[z])), 5)', 'GIA TRI', '5', 1e-13),
+    (9, 'e39', 'Q', 'ISERROR(1 / MINX(FILTER(Qn, FALSE()), Qn[z]) + 0)', 'GIA TRI', 'TRUE', 1e-13),
+    (9, 'e40', 'Q', 'ISERROR(1.5 / MIN(Qn[z]) * 0)', 'GIA TRI', 'TRUE', 1e-13),
+    (9, 'e41', 'Q', 'VAR x = SQRT(MIN(Qn[m])) RETURN IFERROR(x, 5)', 'LOI', '', 1e-13),
+    (9, 'e42', 'Q', 'VAR x = SQRT(MIN(Qn[m])) RETURN ISERROR(x)', 'LOI', '', 1e-13),
+    (9, 'e43', 'Q', 'VAR x = 1 / MIN(Qn[z]) RETURN IFERROR(x, 5)', 'GIA TRI', '5', 1e-13),
+    (9, 'e44', 'Q', 'VAR x = MIN(Qn[m]) RETURN IFERROR(SQRT(x), 5)', 'GIA TRI', '5', 1e-13),
+    (9, 'e45', 'Q', 'VAR x = SQRT(MIN(Qn[m])) RETURN IFERROR(x + 1, 5)', 'LOI', '', 1e-13),
+    (9, 'e46', 'Q', 'IFERROR(VAR x = 2 RETURN SQRT(MIN(Qn[m]) * x), 5)', 'GIA TRI', '5', 1e-13),
+    (9, 'e47', 'Q', 'VAR x = SQRT(MIN(Qn[m])) RETURN 1', 'GIA TRI', '1', 1e-13),
+    (9, 'e48', 'Q', 'VAR x = SQRT(MIN(Qn[m])) RETURN IF(MIN(Qn[m]) > 0, x, 1)', 'GIA TRI', '1', 1e-13),
+    (9, 'e49', 'Q', 'IFERROR(IFERROR(SQRT(MIN(Qn[m])), ERROR("y")), 7)', 'GIA TRI', '7', 1e-13),
+    (9, 'e50', 'Q', 'IFERROR(SQRT(MIN(Qn[p])), "x") & ""', 'GIA TRI', '1.22474487139159', 1e-13),
+    (9, 'e51', 'Q', 'IFERROR(SQRT(MIN(Qn[m])), "x") & ""', 'GIA TRI', 'x', 1e-13),
+    (9, 'e52', 'Q', 'ISERROR(IFERROR(SQRT(MIN(Qn[m])), 1 / 0))', 'GIA TRI', 'TRUE', 1e-13),
+    (9, 'e53', 'Q', 'VAR x = SQRT(MIN(Qn[m])) RETURN IFERROR(IF(MIN(Qn[m]) > 0, x, 1), 5)', 'GIA TRI', '1', 1e-13),
+    (9, 'e54', 'Q', 'IFERROR(VAR x = SQRT(MIN(Qn[m])) RETURN 1, 5)', 'GIA TRI', '1', 1e-13),
+    (9, 'e55', 'Q', 'IFERROR(IFERROR(SQRT(MIN(Qn[m])), SQRT(MIN(Qn[m4]))), 7)', 'GIA TRI', '7', 1e-13),
+    (9, 'e56', 'Q', 'ISERROR(IFERROR(SQRT(MIN(Qn[m])), SQRT(MIN(Qn[m4]))))', 'GIA TRI', 'TRUE', 1e-13),
+    (9, 'e57', 'Q', 'IFERROR(SQRT(MIN(Qn[m])), 1 / MIN(Qn[z]))', 'GIA TRI', 'inf', 1e-13),
+    (9, 'e58', 'Q', 'IFERROR(IFERROR(SQRT(MIN(Qn[m])), 1), 7)', 'GIA TRI', '1', 1e-13),
+    (9, 'e59', 'Q', 'ISERROR(IFERROR(SQRT(MIN(Qn[m])), 1))', 'GIA TRI', 'FALSE', 1e-13),
+    (9, 'e60', 'Q', 'ISERROR(SUMX(Qs, SQRT(Qs[w])))', 'LOI', '', 1e-13),
+    (9, 'e61', 'Q', 'SUMX(Qs, IFERROR(SQRT(Qs[w]), 0))', 'GIA TRI', '1', 1e-13),
+    (9, 'e62', 'Q', 'IFERROR(MAXX(Qs, SQRT(Qs[w])), 9)', 'LOI', '', 1e-13),
+    (9, 'e63', 'Q', 'IFERROR(SUMX(Qs, VALUE(Qs[t])), 9)', 'LOI', '', 1e-13),
+    (9, 'e64', 'Q', 'IFERROR(COUNTX(Qs, SQRT(Qs[w])), 9)', 'LOI', '', 1e-13),
+    (9, 'e65', 'Q', 'IFERROR(SUMX(FILTER(Qs, Qs[w] > 0), SQRT(Qs[w])), 9)', 'GIA TRI', '1', 1e-13),
+    (9, 'e66', 'Q', 'IFERROR(CONCATENATEX(Qs, SQRT(Qs[w]) & ""), "x")', 'GIA TRI', 'x', 1e-13),
+    (9, 'e67', 'Q', 'IFERROR(IF(MIN(Qn[m]) > 0, SQRT(MIN(Qn[m])), 0), 5)', 'GIA TRI', '0', 1e-13),
+    (9, 'e68', 'Q', 'ISERROR(IF(MIN(Qn[m]) > 0, SQRT(MIN(Qn[m])), 0))', 'GIA TRI', 'FALSE', 1e-13),
+    (9, 'e69', 'Q', 'ISERROR(IF(MIN(Qn[m]) < 0, SQRT(MIN(Qn[m])), 0))', 'GIA TRI', 'TRUE', 1e-13),
+    (9, 'e70', 'Q', 'ISERROR(SWITCH(TRUE(), MIN(Qn[m]) > 0, SQRT(MIN(Qn[m])), 0))', 'GIA TRI', 'FALSE', 1e-13),
+    (9, 'e71', 'Q', 'IFERROR(MIN(Qn[m]) > 0 && SQRT(MIN(Qn[m])) > 0, 5)', 'GIA TRI', 'FALSE', 1e-13),
+    (9, 'e72', 'Q', 'IFERROR(MIN(Qn[m]) < 0 || SQRT(MIN(Qn[m])) > 0, 5)', 'GIA TRI', 'TRUE', 1e-13),
+    (9, 'e73', 'Q', 'IFERROR(COALESCE(1, SQRT(MIN(Qn[m]))), 5)', 'GIA TRI', '1', 1e-13),
+    (9, 'e74', 'Q', 'IFERROR(DIVIDE(1, MIN(Qn[z]), SQRT(MIN(Qn[m]))), 5)', 'LOI', '', 1e-13),
+    (9, 'e75', '', 'IF(FALSE(), ERROR("x"), 1)', 'GIA TRI', '1', 1e-13),
+    (9, 'e76', 'Q', 'ISERROR(IF(MIN(Qn[m]) > 0, ERROR("x"), 1))', 'GIA TRI', 'FALSE', 1e-13),
+    (9, 'e77', '', 'ISERROR(ERROR("x"))', 'GIA TRI', 'TRUE', 1e-13),
+    (9, 'e78', 'Q', 'IFERROR(IF(MIN(Qn[m]) < 0, SQRT(MIN(Qn[m])), 0), 5)', 'GIA TRI', '5', 1e-13),
+    (9, 'e79', 'Q', 'ISERROR(SWITCH(MIN(Qn[z]), 1, SQRT(MIN(Qn[m])), 0))', 'GIA TRI', 'FALSE', 1e-13),
+    (9, 'e80', 'Q', 'ISERROR(MIN(Qn[m]) > 0 && SQRT(MIN(Qn[m])) > 0)', 'GIA TRI', 'FALSE', 1e-13),
+    (9, 'e81', 'Q', 'IFERROR(IF.EAGER(MIN(Qn[m]) > 0, SQRT(MIN(Qn[m])), 0), 5)', 'GIA TRI', '0', 1e-13),
+    (9, 'e82', 'Q', 'ISERROR(DIVIDE(SQRT(MIN(Qn[m])), 2))', 'GIA TRI', 'TRUE', 1e-13),
+    (9, 'e83', 'Q', 'IFERROR([bad], 5)', 'GIA TRI', '5', 1e-13),
+    (9, 'e84', 'Q', 'ISERROR([bad])', 'GIA TRI', 'TRUE', 1e-13),
+    (9, 'e85', 'Q', 'IFERROR(CALCULATE(SQRT(MIN(Qn[m]))), 5)', 'GIA TRI', '5', 1e-13),
+    (9, 'e86', 'Q', 'IFERROR(SUMX(Qn, [bad]), 5)', 'LOI', '', 1e-13),
+    (9, 'e87', 'Q', 'SUMX(Qn, IFERROR([bad], 1))', 'GIA TRI', '4', 1e-13),
+    (9, 'e88', 'Q', 'IFERROR([bad] + 1, 5)', 'GIA TRI', '5', 1e-13),
+    (9, 'e89', 'Q', 'IFERROR(VALUES(Qn[v]) + 0, 4)', 'GIA TRI', '4', 1e-13),
+    (9, 'e90', 'Q', 'ISERROR(VALUES(Qn[v]) + 0)', 'GIA TRI', 'TRUE', 1e-13),
+    (9, 'e91', 'Q', 'IFERROR(VALUES(Qn[p]) + 0, 4)', 'GIA TRI', '1.5', 1e-13),
+    (9, 'e92', 'Q', 'IFERROR(VALUES(Qn[v]), 4)', 'GIA TRI', '4', 1e-13),
+    (9, 'e93', 'Q', 'ISERROR(VALUES(Qn[v]))', 'GIA TRI', 'TRUE', 1e-13),
+    (9, 'l06', 'Q', 'IFERROR(FIND("z", MAX(Qn[s])), 0)', 'GIA TRI', '0', 1e-13),
+    (9, 'l07', 'Q', 'IFERROR(MID(MAX(Qn[s]), MIN(Qn[m]), 1), "x")', 'GIA TRI', 'x', 1e-13),
+    (9, 'l08', 'Q', 'IFERROR(REPT(MAX(Qn[s]), MIN(Qn[m])), "x")', 'GIA TRI', 'x', 1e-13),
+    (9, 'l09', 'Q', 'IFERROR(POWER(MIN(Qn[m]), 0.5), 5)', 'GIA TRI', '5', 1e-13),
+    (9, 'l10', 'Q', 'IFERROR(LOG(MIN(Qn[m])), 5)', 'GIA TRI', '5', 1e-13),
+    (9, 'l11', 'Q', 'IFERROR(UNICHAR(MIN(Qn[z])), "x")', 'GIA TRI', 'x', 1e-13),
+    (9, 'l12', 'Q', 'IFERROR(TIMEVALUE(MAX(Qn[s])), 5)', 'GIA TRI', '5', 1e-13),
+    (9, 'l13', 'Q', 'IFERROR(DATEVALUE(MAX(Qn[s])), 5)', 'GIA TRI', '5', 1e-13),
+    (9, 'l14', 'Q', 'IFERROR(LEFT(MAX(Qn[s]), MIN(Qn[m])), "x")', 'GIA TRI', 'x', 1e-13),
+    (9, 'l15', 'Q', 'IFERROR(SUBSTITUTE(MAX(Qn[s]), "a", "b", MIN(Qn[z])), "x")', 'DUNG', 'x', 1e-13),
+    (9, 'l16', 'Q', 'IFERROR(FACT(MIN(Qn[m])), 5)', 'GIA TRI', '5', 1e-13),
+    (9, 'l17', 'Q', 'IFERROR(MROUND(5, MIN(Qn[m])), 5)', 'GIA TRI', '5', 1e-13),
+    (9, 'l18', 'Q', 'IFERROR(CEILING(5, MIN(Qn[m])), 5)', 'GIA TRI', '5', 1e-13),
+    (9, 'l19', 'Q', 'IFERROR(VALUE(MAX(Qn[s])) + 1, 5)', 'GIA TRI', '5', 1e-13),
+    (9, 'l20', 'Q', 'IFERROR(MAX(Qn[s]) + 1, 5)', 'GIA TRI', '5', 1e-13),
+    (9, 'l21', 'Q', 'IFERROR(COMBIN(MIN(Qn[m]), 1), 5)', 'DUNG', '5', 1e-13),
+    (9, 'l22', 'Q', 'IFERROR(SQRT(MIN(Qn[m])) * 0, 5)', 'GIA TRI', '5', 1e-13),
+    (9, 'l23', 'Q', 'IFERROR(FORMAT(SQRT(MIN(Qn[m])), "0"), "x")', 'GIA TRI', 'x', 1e-13),
+    (9, 'l24', 'Q', 'IFERROR(LEN(SQRT(MIN(Qn[m])) & ""), 5)', 'GIA TRI', '5', 1e-13),
+    (9, 'l25', 'Q', 'IFERROR(SEARCH("z", MAX(Qn[s])), 0)', 'GIA TRI', '0', 1e-13),
+    (9, 'l26', 'Q', 'IFERROR(NORM.DIST(1, 0, MIN(Qn[z]), TRUE()), 9)', 'GIA TRI', '9', 1e-13),
+    (9, 'l27', 'Q', 'ISERROR(ROUND(SQRT(MIN(Qn[m])), 2))', 'GIA TRI', 'TRUE', 1e-13),
+    (9, 'l28', 'Q', 'IFERROR(DATE(2026, 1, MAX(Qn[s])), 5)', 'GIA TRI', '5', 1e-13),
+    (9, 'l29', 'Q', 'IFERROR(ABS(SQRT(MIN(Qn[m]))), 5)', 'GIA TRI', '5', 1e-13),
+    (9, 'l30', 'Q', 'IFERROR(MAX(SQRT(MIN(Qn[m])), 1), 5)', 'GIA TRI', '5', 1e-13),
+    (9, 'l31', 'Q', 'IFERROR(SQRT(MIN(Qn[m])) = 1, 5)', 'GIA TRI', '5', 1e-13),
+    (9, 'l32', 'Q', 'IFERROR(ISBLANK(SQRT(MIN(Qn[m]))), 5)', 'GIA TRI', '5', 1e-13),
+    (9, 'l33', 'Q', 'IFERROR(AVERAGEX(Qs, SQRT(Qs[w])), 9)', 'LOI', '', 1e-13),
+    (9, 'l34', 'Q', 'IFERROR(MINX(Qs, SQRT(Qs[w])), 9)', 'LOI', '', 1e-13),
+    (9, 'l35', 'Q', 'IFERROR(PRODUCTX(Qs, SQRT(Qs[w])), 9)', 'LOI', '', 1e-13),
+    (9, 'l36', 'Q', 'IFERROR(COUNTAX(Qs, SQRT(Qs[w])), 9)', 'LOI', '', 1e-13),
+    (9, 'l37', 'Q', 'IFERROR(MEDIANX(Qs, SQRT(Qs[w])), 9)', 'LOI', '', 1e-13),
+    (9, 'l38', 'Q', 'IFERROR(PERCENTILEX.INC(Qs, SQRT(Qs[w]), 0.5), 9)', 'LOI', '', 1e-13),
+    (9, 'l39', 'Q', 'IFERROR(GEOMEANX(Qs, SQRT(Qs[w])), 9)', 'LOI', '', 1e-13),
+    (9, 'l40', 'Q', 'IFERROR(STDEVX.P(Qs, SQRT(Qs[w])), 9)', 'LOI', '', 1e-13),
+    (9, 'l41', 'Q', 'IFERROR(VARX.P(Qs, SQRT(Qs[w])), 9)', 'LOI', '', 1e-13),
+    (9, 'l42', 'Q', 'IFERROR(RANKX(Qs, SQRT(Qs[w]), 1), 9)', 'LOI', '', 1e-13),
+    (9, 'l43', 'Q', 'IFERROR(CONCATENATEX(Qs, SQRT(Qs[w])), "x")', 'GIA TRI', 'x', 1e-13),
+    (9, 'l44', 'Q', 'IFERROR(COUNTROWS(FILTER(Qs, SQRT(Qs[w]) > 0)), 9)', 'LOI', '', 1e-13),
+    (9, 'l45', 'Q', 'IFERROR(SUMX(ADDCOLUMNS(Qs, "r", SQRT(Qs[w])), [r]), 9)', 'LOI', '', 1e-13),
+    (9, 'l46', 'Q', 'IFERROR(SUMX(Qs, LEN(SQRT(Qs[w]) & "")), 9)', 'LOI', '', 1e-13),
+    (9, 'l47', 'Q', 'IFERROR(CALCULATE(COUNTROWS(Qs), FILTER(Qs, SQRT(Qs[w]) > 0)), 9)', 'LOI', '', 1e-13),
+    (9, 'l48', 'Q', 'IFERROR(MAXX(Qs, SQRT(Qs[w]) & ""), "x")', 'LOI', '', 1e-13),
+    (9, 'l49', 'Q', 'IFERROR(COUNTROWS(ADDCOLUMNS(Qs, "r", SQRT(Qs[w]))), 9)', 'GIA TRI', '2', 1e-13),
+    (9, 'l50', 'Q', 'IFERROR(CONCATENATEX(Qs, Qs[t], ",", SQRT(Qs[w]), ASC), "x")', 'LOI', '', 1e-13),
+    (9, 'l51', 'Q', 'IFERROR(MAXX(FILTER(Qs, SQRT(Qs[w]) > 0), Qs[v]), 9)', 'LOI', '', 1e-13),
+    (9, 'l52', 'Q', 'IFERROR(SUMX(Qs, IF(Qs[w] > 0, SQRT(Qs[w]), 0)), 9)', 'GIA TRI', '1', 1e-13),
+    (9, 'l53', 'Q', 'IFERROR(SUMX(Qs, Qs[v] + SQRT(Qs[w])), 9)', 'LOI', '', 1e-13),
+    (9, 'l54', 'Q', 'IFERROR(COUNTX(Qs, SQRT(Qs[w]) & ""), 9)', 'LOI', '', 1e-13),
+    (9, 'l55', 'Q', 'IFERROR(AVERAGEX(Qs, LEN(SQRT(Qs[w]) & "")), 9)', 'LOI', '', 1e-13),
+    (9, 'l56', 'Q', 'IFERROR(MINX(Qs, SQRT(Qs[w]) & ""), "x")', 'LOI', '', 1e-13),
+    (9, 'l57', 'Q', 'IFERROR(COUNTX(Qn, 1 / Qn[z]), 5)', 'GIA TRI', '4', 1e-13),
+    (9, 'l58', 'Q', 'IFERROR(MINX(Qn, IF(Qn[v] = 1, 1 / Qn[z], Qn[v])), 5)', 'GIA TRI', '2', 1e-13),
+    (9, 'l59', 'Q', 'ISERROR(1 / MIN(Qn[z]) > 0)', 'GIA TRI', 'FALSE', 1e-13),
+    (9, 'l60', 'Q', 'IFERROR(1 / MIN(Qn[z]) > 0, 5)', 'GIA TRI', 'TRUE', 1e-13),
+    (9, 'l61', 'Q', 'IFERROR(GEOMEANX(Qs, Qs[w]), 9)', 'GIA TRI', '9', 1e-13),
+    (9, 'l62', 'Q', 'IFERROR(STDEVX.S(FILTER(Qs, Qs[w] > 0), Qs[w]), 9)', 'GIA TRI', '9', 1e-13),
+    (9, 'l63', 'Q', 'IFERROR(1E308 * MAX(Qn[v]), 5)', 'GIA TRI', '5', 1e-13),
+    (9, 'l64', 'Q', '1E308 * MAX(Qn[v])', 'GIA TRI', 'inf', 1e-13),
+    (9, 'l65', 'Q', 'IFERROR(SUMX(Qs, IFERROR(SQRT(Qs[w]), 1 / 0)), 5)', 'GIA TRI', '5', 1e-13),
+    (9, 'l66', 'Q', 'IFERROR(1 / MIN(Qn[z]) & "", "x")', 'GIA TRI', 'inf', 1e-13),
+    (9, 'l67', 'Q', 'IFERROR(FORMAT(1 / MIN(Qn[z]), "0"), "x")', 'GIA TRI', 'inf', 1e-13),
+    (9, 'l68', 'Q', 'IFERROR(INT(1 / MIN(Qn[z])), 5)', 'GIA TRI', '5', 1e-13),
+    (9, 'l69', 'Q', 'ISERROR(ISBLANK(1 / MIN(Qn[z])))', 'GIA TRI', 'FALSE', 1e-13),
+    (9, 'l70', 'Q', 'IFERROR(IF(1 / MIN(Qn[z]) > 0, 1, 2), 5)', 'GIA TRI', '1', 1e-13),
+    (9, 'l71', 'Q', 'IFERROR(-1 / MIN(Qn[z]), 5)', 'GIA TRI', '5', 1e-13),
+    (9, 'l72', 'Q', 'ISERROR(MAX(1 / MIN(Qn[z]), 1))', 'GIA TRI', 'TRUE', 1e-13),
+    (9, 'l73', 'Q', 'IFERROR(ROUND(1 / MIN(Qn[z]), 0), 5)', 'GIA TRI', '5', 1e-13),
+    (9, 'l74', 'Q', 'IFERROR(SQRT(-1 / MIN(Qn[z])), 5)', 'GIA TRI', '5', 1e-13),
+    (9, 'l75', 'Q', 'IFERROR(1 / MIN(Qn[z]) - 1 / MIN(Qn[z]), 5)', 'GIA TRI', '5', 1e-13),
+    (9, 'l76', 'Q', 'ISERROR(EXP(1000 * MAX(Qn[v])))', 'GIA TRI', 'TRUE', 1e-13),
+    (9, 'l77', 'Q', 'EXP(1000 * MAX(Qn[v]))', 'LOI', '', 1e-13),
+    (9, 'l78', 'Q', 'ISERROR(POWER(10, 400 * MAX(Qn[v])))', 'GIA TRI', 'TRUE', 1e-13),
+    (9, 'l79', 'Q', 'IFERROR(CONVERT(1 / MIN(Qn[z]), STRING), "x")', 'GIA TRI', 'inf', 1e-13),
+    (9, 'l80', 'Q', 'IFERROR(1 / MIN(Qn[z]) = 1 / MIN(Qn[z]), 5)', 'GIA TRI', 'TRUE', 1e-13),
+    (9, 'n23', 'Q', 'CONVERT(MIN(Qn[p]), INTEGER)', 'GIA TRI', '2', 1e-13),
+    (9, 'n24', 'Q', 'CONVERT(MAX(Qn[s2]), INTEGER)', 'GIA TRI', '2', 1e-13),
+    (9, 'n25', 'Q', 'CONVERT(MAX(Qn[s2]), DOUBLE)', 'GIA TRI', '2', 1e-13),
+    (9, 'n26', 'Q', 'CONVERT(MAX(Qn[s2]), BOOLEAN)', 'GIA TRI', 'TRUE', 1e-13),
+    (9, 'n27', 'Q', 'CONVERT(MIN(Qn[p]), STRING)', 'GIA TRI', '1.5', 1e-13),
+    (9, 'n28', 'Q', 'CONVERT(MIN(Qn[p]), CURRENCY)', 'GIA TRI', '1.5', 1e-13),
+    (9, 'n29', 'Q', 'CONVERT(MIN(Qn[p]), DATETIME)', 'NGAY', '1899-12-31 12:00:00|12/31/1899 12:00:00 PM', 1e-13),
+    (9, 'n30', 'Q', 'CONVERT(MAX(Qs[d]), STRING)', 'NGAY', '2026-01-02 00:00:00|1/2/2026', 1e-13),
+    (9, 'n31', 'Q', 'CONVERT(MAX(Qs[d]), INTEGER)', 'GIA TRI', '46024', 1e-13),
+    (9, 'n32', 'Q', 'CONVERT(MAX(Qs[t]), BOOLEAN)', 'LOI', '', 1e-13),
+    (9, 'n33', 'Q', 'IFERROR(CONVERT(MAX(Qs[t]), BOOLEAN), "x")', 'GIA TRI', 'x', 1e-13),
+    (9, 'n34', 'Q', 'CONVERT(MAX(Qs[s]), DATETIME)', 'LOI', '', 1e-13),
+    (9, 'n35', 'Q', 'CONVERT(MIN(Qn[m]) * 2.5, INTEGER)', 'GIA TRI', '-3', 1e-13),
+    (9, 'n36', '', 'CONVERT(1E20, INTEGER)', 'LOI', '', 1e-13),
+    (9, 'n37', '', 'CONVERT(0.1 + 0.2, DOUBLE) & ""', 'GIA TRI', '0.3', 1e-13),
+    (9, 'n38', 'Q', 'CONVERT(MAX(Qn[s]), DATETIME)', 'LOI', '', 1e-13),
+    (9, 'n39', '', 'CONVERT("  12 ", INTEGER)', 'GIA TRI', '12', 1e-13),
+    (9, 'n40', '', 'CONVERT("1,5", DOUBLE)', 'GIA TRI', '15', 1e-13),
+    (9, 'n41', '', 'CONVERT(46024.75, INTEGER)', 'GIA TRI', '46025', 1e-13),
+    (9, 'n42', '', 'CONVERT(TRUE(), STRING)', 'GIA TRI', 'TRUE', 1e-13),
+    (9, 'n43', '', 'CONVERT(TRUE(), DATETIME)', 'NGAY', '1899-12-31 00:00:00|12/31/1899', 1e-13),
+    (9, 'n44', '', 'CONVERT(DATE(2026, 1, 2), BOOLEAN)', 'GIA TRI', 'TRUE', 1e-13),
+    (9, 'n45', '', 'CONVERT(1.23455, CURRENCY) & ""', 'GIA TRI', '1.2346', 1e-13),
+    (9, 'n46', '', 'CONVERT(-1.23455, CURRENCY)', 'GIA TRI', '-1.2346', 1e-13),
+    (9, 'n47', '', 'CONVERT(1.00005, CURRENCY)', 'GIA TRI', '1.0001', 1e-13),
+    (9, 'n48', '', 'CONVERT("12.7", INTEGER)', 'GIA TRI', '13', 1e-13),
+    (9, 'n49', '', 'CONVERT("abc", STRING)', 'GIA TRI', 'abc', 1e-13),
+    (9, 'n50', '', 'CONVERT("1.5", CURRENCY)', 'GIA TRI', '1.5', 1e-13),
+    (9, 'n51', '', 'CONVERT("true", BOOLEAN)', 'GIA TRI', 'TRUE', 1e-13),
+    (9, 'n52', '', 'CONVERT("0", BOOLEAN)', 'GIA TRI', 'FALSE', 1e-13),
+    (9, 'n53', '', 'CONVERT("yes", BOOLEAN)', 'LOI', '', 1e-13),
+    (9, 'n54', '', 'CONVERT(BLANK(), DOUBLE)', 'TRONG', '', 1e-13),
+    (9, 'n55', '', 'CONVERT(BLANK(), DATETIME)', 'TRONG', '', 1e-13),
+    (9, 'n56', '', 'CONVERT(BLANK(), CURRENCY)', 'TRONG', '', 1e-13),
+    (9, 'n57', '', 'CONVERT(-0.5, INTEGER)', 'GIA TRI', '-1', 1e-13),
+    (9, 'n58', '', 'CONVERT(0.5, INTEGER)', 'GIA TRI', '1', 1e-13),
+    (9, 'n59', '', 'CONVERT("2026-01-02 13:45", DATETIME)', 'NGAY', '2026-01-02 13:45:00|1/2/2026 1:45:00 PM', 1e-13),
+    (9, 'n60', '', 'CONVERT(46024.5, STRING)', 'GIA TRI', '46024.5', 1e-13),
+    (9, 'n61', '', 'CONVERT(DATE(2026,1,2) + 0.5, STRING)', 'NGAY', '2026-01-02 12:00:00|1/2/2026 12:00:00 PM', 1e-13),
+    (9, 'n62', '', 'CONVERT(1/3, STRING)', 'GIA TRI', '0.333333333333333', 1e-13),
+    (9, 'n63', '', 'CONVERT(1E16, STRING)', 'GIA TRI', '1E+16', 1e-13),
+    (9, 'n64', '', 'CONVERT(123456789012345678, INTEGER) & ""', 'DUNG', '123456789012345678', 1e-13),
+    (9, 'n65', '', 'CONVERT(2.5, CURRENCY) & ""', 'GIA TRI', '2.5', 1e-13),
+    (9, 'n66', '', 'CONVERT(CONVERT(2.5, CURRENCY), INTEGER)', 'GIA TRI', '3', 1e-13),
+    (9, 'n67', '', 'CONVERT("12", CURRENCY) + 0', 'GIA TRI', '12', 1e-13),
+    (9, 'n68', '', 'CONVERT(1E15, CURRENCY)', 'LOI', '', 1e-13),
+    (9, 'n69', '', 'CONVERT(-1E15, CURRENCY)', 'LOI', '', 1e-13),
+    (9, 'n70', '', 'CONVERT("46024", DATETIME)', 'LOI', '', 1e-13),
+    (9, 'n71', '', 'CONVERT(-1, DATETIME)', 'NGAY', '1899-12-29 00:00:00|12/29/1899', 1e-13),
+    (9, 'n72', '', 'CONVERT(3000000, DATETIME)', 'DUNG', '', 1e-13),
+    (9, 'n73', '', 'CONVERT("", INTEGER)', 'LOI', '', 1e-13),
+    (9, 'n74', '', 'CONVERT("", STRING)', 'GIA TRI', '', 1e-13),
+    (9, 'n75', '', 'CONVERT("", BOOLEAN)', 'TRONG', '', 1e-13),
+    (9, 'n76', '', 'CONVERT("", DATETIME)', 'LOI', '', 1e-13),
+    (10, 'a1', '', 'CONCATENATEX({"b", "a"}, [Value], REPT("-", 3), [Value], ASC)', 'GIA TRI', 'a---b', 1e-13),
+    (10, 'a2', 'P', 'CONCATENATEX({3, 1, 2}, [Value], IF([m] > 3, "; ", ","), [Value], ASC)', 'GIA TRI', '1; 2; 3', 1e-13),
+    (10, 'a3', 'P', 'CONCATENATEX({3, 1, 2}, [Value], IF([m] > 99, ","), [Value], ASC)', 'GIA TRI', '123', 1e-13),
+    (10, 'a4', 'P', 'CONCATENATEX({3, 1, 2}, [Value], [m], [Value], ASC)', 'GIA TRI', '1132133', 1e-13),
+)
+
+_TB_MAX_TOKENS = 100_000
+_TB_DAY_ZERO = _tb_dt.datetime(1899, 12, 30)
+_TB_TINY = 1e-305  # số nhỏ hơn mức này Power BI ghi là 0
+_TB_TEXT_TYPES = ("string", "varchar")
+_TB_AT_ONCE = 6  # số câu chạy cùng lúc
+_TB_PER_QUERY, _TB_QUERY_CHARS = 20, 150_000
 
 
-def _ty_places(report):
-    """Mỗi cột: nằm ở đâu và kiểu gì, chỉ từ cố định."""
-    found = {}
-    for (t, c), entry in report.column_names.items():
-        table_sql = report.table_sql.get(t)
-        place = "bảng DAX" if table_sql is not None and table_sql.dax_function else "bảng nguồn"
-        found[(t.casefold(), c.casefold())] = (place, entry.data_type or "trống")
-    for (t, c), entry in report.calculated_columns.items():
-        found[(t.casefold(), c.casefold())] = ("cột tính", entry.data_type or "trống")
-    return found
-
-
-def _ty_lines(reports):
-    untyped, reads, shapes = Counter(), Counter(), {}
-    for report in reports:
-        places = _ty_places(report)
-        for place, kind in places.values():
-            untyped[(place, "trống" if kind == "trống" else "có")] += 1
-        stub = SimpleNamespace(
-            sources=[
-                SimpleNamespace(pbi_table=t, block=f"bang_{n}" if e.level == "full" else None)
-                for n, (t, e) in enumerate(report.table_sql.items(), start=1)
-            ],
-            chain_measures=(),
-        )
-        names = _rt_dx.DaxNames.of(report)
-        for key, entry in report.calculated_columns.items():
-            with _RtWatch(go_on=False) as watch:
-                try:
-                    _rt_code._Writer(report, stub, names)._raw_calc(key)
-                    continue
-                except _rt_code.CodeSqlUnsupported:
-                    pass
-            # cột sâu nhất gây ra lỗi được ghi trước: chỉ xét cột tự nó hỏng, không xét cột đọc nó
-            if next(iter(watch.calc)) != key:
-                continue
-            why, node, _ = watch.calc[key]
-            shape = _rt_shape(entry.dax)
-            shapes[(shape, why, node)] = shapes.get((shape, why, node), 0) + 1
-            if node in ("Date", "Month", "Year", "EoMonth", "Fn", "Compare"):
-                refs = [t for t in tokenize(entry.dax) if t.kind == "ref"]
-                keys = {((t.table or key[0]).casefold(), t.name.casefold()) for t in refs}
-                kinds = sorted({"/".join(places.get(k, ("không thấy",))) for k in keys})
-                reads[(node, why, " + ".join(kinds) or "không đọc cột nào")] += 1
-    out = ["C1. Cột theo nơi chứa (kiểu có ghi / để trống):"]
-    out.extend(
-        f"    {place}: {untyped[(place, 'có')]} / {untyped[(place, 'trống')]}"
-        for place in ("cột tính", "bảng DAX", "bảng nguồn")
+def _tb_write(model, dax):
+    """SQL code viết cho công thức này, qua đúng đường của chatbot; None và lý do khi code dừng."""
+    parts = _TB_MODELS.get(model, {})
+    visual = FormulaVisual(
+        "v", "card", None, (FormulaField("Y", "measure", "bang", "thu", None),), (), (), ()
     )
-    out.append("C2. Cột tự nó dừng ở hàm ngày hoặc phép so: dạng · lý do · cột nó đọc/kiểu · số cột")
-    out.extend(f"    {n} · {w} · {k} · {c}" for (n, w, k), c in reads.most_common())
-    out.append(f"C3. Mọi hình công thức tự nó dừng ({len(shapes)} hình): số cột · dạng · lý do · hình")
-    ranked = sorted(shapes.items(), key=lambda item: (item[0][2], -item[1], item[0][0]))
-    out.extend(f"    {c} · {n} · {w} · {s}" for (s, w, n), c in ranked)
-    return out
+    report = ReportFormula(
+        report_id="Thử hàm",
+        division=None,
+        scope=FormulaScope(),
+        pages=(FormulaPage("p", "Thử", 0, False, (), (visual,)),),
+        measures={
+            **parts.get("measures", {}),
+            "thu": FormulaMeasure("thu", "thu", "bang", dax, (), ()),
+        },
+        calculated_columns={},
+        sources=parts.get("sources", {}),
+        relationships=(),
+        calculation_items=(),
+        field_parameters=(),
+        dimension_uc={},
+        culture="en-US",
+        table_sql=parts.get("table_sql", {}),
+        column_names=parts.get("column_names", {}),
+    )
+    target = _TbTarget("Thử hàm", "thu", None, "p", "v", (), "image", None)
+    tree = _tb_build_tree(
+        report, target, question="", image_text=None, max_tokens=_TB_MAX_TOKENS
+    )
+    coded = _tb_code_sql(report, tree)
+    if coded.status == "code" and coded.sql is not None:
+        return coded.sql, None
+    return None, " · ".join((*coded.unknown_functions, *coded.notes)) or "không rõ lý do"
 
 
-print("\n".join(_ty_lines(_why_search().formula_reports(AllowedDivisions.parse(DIVISIONS)))))
+def _tb_run(written):
+    """{mã ca: (kiểu, giá trị), ("LOI", câu lỗi lúc chạy) hoặc ("SAI", câu lỗi khi đọc SQL)}: chạy
+    chung một câu, câu chung lỗi thì chia đôi cho tới khi còn đúng ca lỗi."""
+    query = "\nUNION ALL\n".join(
+        f"SELECT '{case}' AS ca, typeof(gia_tri) AS kieu, CAST(gia_tri AS STRING) AS so FROM (\n"
+        f"{sql}\n) AS x_{case}"
+        for case, sql in written
+    )
+    kind = "SAI"
+    try:
+        frame = spark.sql(query)  # noqa: F821
+        frame.schema  # noqa: B018 - bắt Databricks đọc câu SQL trước khi chạy
+        kind = "LOI"
+        rows = frame.collect()
+    except Exception as error:  # mọi lỗi của một ca là kết quả của ca đó
+        if len(written) == 1:
+            return {written[0][0]: (kind, " ".join(str(error).split())[:300])}
+        half = len(written) // 2
+        return {**_tb_run(written[:half]), **_tb_run(written[half:])}
+    found = {row[0]: (str(row[1]).lower(), row[2]) for row in rows}
+    return {case: found.get(case, ("TRONG", "")) for case, _ in written}
+
+
+def _tb_timed(written):
+    start = time.time()
+    return written, _tb_run(written), time.time() - start
+
+
+def _tb_moment(text):
+    """Ngày giờ của '2026-01-05', '2026-01-05 13:05:07' hay có phần lẻ của giây."""
+    match = re.match(r"(\d{4})-(\d\d)-(\d\d)(?:[ T](\d\d):(\d\d):(\d\d))?", text)
+    return _tb_dt.datetime(*(int(part or 0) for part in match.groups())) if match else None
+
+
+def _tb_number(text):
+    return math.nan if "nan" in text.lower() else float(text)
+
+
+def _tb_same(kind, value, how, shown, close):
+    """Kết quả (kind, value) của Databricks có đúng như Power BI không."""
+    if how == "DUNG":
+        if kind == "LOI":
+            return True
+        how = "GIA TRI" if shown else "LOI"
+    if kind in ("SAI", "LOI") or how == "LOI":
+        return kind == how
+    if value is None:
+        kind = "TRONG"
+    if how == "NGAY":
+        shown, text = shown.split("|")
+        if kind in _TB_TEXT_TYPES:
+            return value == text
+    if how == "TRONG" or kind == "TRONG":
+        return kind == how
+    if kind.startswith("bool"):
+        return value.upper() == shown
+    if how.startswith("THU TU "):
+        mark = how[len("THU TU "):]
+        return sorted(value.split(mark)) == sorted(shown.split(mark))
+    if kind in _TB_TEXT_TYPES:
+        return value.lower() == shown.lower() if how == "HOA THUONG" else value == shown
+    if kind.startswith(("date", "timestamp")):
+        return how == "NGAY" and _tb_moment(value) == _tb_moment(shown)
+    try:
+        if how == "NGAY":  # code viết số ngày, Power BI ghi như ngày
+            wanted = (_tb_moment(shown) - _TB_DAY_ZERO) / _tb_dt.timedelta(days=1)
+        else:
+            wanted = _tb_number(shown)
+        got = _tb_number(value)
+    except ValueError:
+        return False
+    if math.isnan(wanted) or math.isnan(got):
+        return math.isnan(wanted) and math.isnan(got)
+    tiny = _TB_TINY if close > 1e-13 else 1e-15
+    return math.isclose(got, wanted, rel_tol=close, abs_tol=tiny)
+
+
+def _tb_queries(written, alone):
+    """Các câu để chạy: ca phải báo lỗi chạy riêng, các ca khác gom lại."""
+    queries, group, size = [], [], 0
+    for case, sql in written:
+        if case in alone:
+            queries.append([(case, sql)])
+            continue
+        if group and (len(group) >= _TB_PER_QUERY or size + len(sql) > _TB_QUERY_CHARS):
+            queries.append(group)
+            group, size = [], 0
+        group.append((case, sql))
+        size += len(sql)
+    return [*queries, *([group] if group else [])]
+
+
+def _tb_check():
+    print("KIỂM HÀM BẢNG, HÀM LẶP, THỐNG KÊ TRÊN DATABRICKS (bản 2026-12-22)")
+    print(f"Spark {getattr(spark, 'version', '?')}")  # noqa: F821
+    matched, total, wrong, stopped, slow = 0, 0, [], [], []
+    for block in TB_BLOCKS:
+        start = time.time()
+        cases = [case for case in _TB_CASES if case[0] == block]
+        written, alone, results = [], set(), {}
+        for _, code, model, dax, how, _, _ in cases:
+            sql, reason = _tb_write(model, dax)
+            if sql is None:
+                results[code] = ("CHUA VIET", reason)
+                continue
+            written.append((code, sql))
+            if how in ("LOI", "DUNG"):
+                alone.add(code)
+        with ThreadPoolExecutor(_TB_AT_ONCE) as pool:
+            for group, found, seconds in pool.map(_tb_timed, _tb_queries(written, alone)):
+                results.update(found)
+                slow.append((seconds, block, group[0][0], group[-1][0], len(group)))
+        good = 0
+        for _, code, _, dax, how, shown, close in cases:
+            kind, value = results[code]
+            if kind == "CHUA VIET":
+                if how == "DUNG":
+                    good += 1
+                else:
+                    stopped.append((code, dax, value))
+            elif _tb_same(kind, value, how, shown, close):
+                good += 1
+            else:
+                wrong.append((code, dax, how, shown, kind, value))
+        matched, total = matched + good, total + len(cases)
+        print(f"Khối {block}: khớp {good}/{len(cases)} · {time.time() - start:.0f} giây")
+    print(f"TỔNG: khớp {matched}/{total} · lệch {len(wrong)} · code chưa viết {len(stopped)}")
+    print("Các câu chạy lâu nhất:")
+    for seconds, block, first, last, count in sorted(slow, reverse=True)[:5]:
+        print(f"   {seconds:.1f} giây: khối {block}, {count} ca, từ {first} tới {last}")
+    for code, dax, how, shown, kind, value in wrong[:40]:
+        print(f"\nLỆCH {code}: {dax[:200]}")
+        print(f"   Power BI: {how} {shown!r}")
+        print(f"   Databricks: {kind} {value!r}")
+    if len(wrong) > 40:
+        print("\nCòn lệch:", ", ".join(line[0] for line in wrong[40:]))
+    for code, dax, reason in stopped[:20]:
+        print(f"\nCHƯA VIẾT {code}: {dax[:120]}\n   {reason[:200]}")
+    if not wrong and not stopped:
+        print("Khớp hết.")
+
+
+def _tb_main():
+    # kho SQL của Databricks chạy chế độ ANSI; notebook trên cụm cũ có thể không
+    key = "spark.sql.ansi.enabled"
+    try:
+        before = spark.conf.get(key)  # noqa: F821
+        spark.conf.set(key, "true")  # noqa: F821
+    except Exception:  # máy chủ không cho đổi: chạy theo chế độ đang có
+        before = None
+        print("(không đổi được chế độ ANSI của notebook, vẫn chạy tiếp)")
+    try:
+        _tb_check()
+    finally:
+        if before is not None:
+            spark.conf.set(key, before)  # noqa: F821
+
+
+_tb_main()
